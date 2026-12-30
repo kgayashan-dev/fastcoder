@@ -15,7 +15,9 @@ from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
-from .providers import ModelError, choose_provider
+from .design import BASE_CSS, BASE_NAME, has_page, plan, repair
+from .providers import DemoProvider, ModelError, choose_provider
+from .review import find_missing
 from .splitter import StreamSplitter
 
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "60000"))
@@ -30,7 +32,8 @@ print("hello")
 
 Write complete, runnable files. When you change an existing file, write the whole \
 file again under the same name, and leave the lines that don't need to change \
-exactly as they are. Don't repeat files that you don't change."""
+exactly as they are. Don't repeat files that you don't change. Never write a second \
+version of a file under a new name."""
 
 
 class Message(BaseModel):
@@ -47,24 +50,36 @@ class GenerateRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     files: list[CodeFile] = []
     model: str | None = None  # None means the default model
+    design: bool = True       # add design help to web page requests
+    polish: bool = False      # the "Improve design" button: keep to base.css
 
 
 class WarmRequest(BaseModel):
     model: str
 
 
+class ReviewRequest(BaseModel):
+    request: str
+    inventory: list[str]
+    model: str | None = None
+
+
 class ZipRequest(BaseModel):
     files: list[CodeFile] = Field(min_length=1)
 
 
-def build_messages(request):
+def build_messages(request, design=""):
     """System prompt, recent history, then the newest request with the current
     files beside it. The oldest messages are dropped first."""
     *history, latest = [message.model_dump() for message in request.messages]
     content = latest["content"]
-    if request.files:
-        blocks = "\n\n".join(f"````text {f.name}\n{f.content}\n````" for f in request.files)
-        content = f"Current files:\n\n{blocks}\n\nRequest: {content}"
+    # The design prompt already describes base.css, so don't send it.
+    marker = BASE_CSS.partition("\n")[0]
+    files = [f for f in request.files if not (design and f.name == BASE_NAME and f.content.startswith(marker))]
+    if files:
+        blocks = "\n\n".join(f"````text {f.name}\n{f.content}\n````" for f in files)
+        names = ", ".join(f.name for f in files)
+        content = f"Current files ({names}):\n\n{blocks}\n\nRequest: {content}"
     room = MAX_CONTEXT_CHARS - len(content)
     if room < 0:
         raise ModelError(
@@ -78,35 +93,74 @@ def build_messages(request):
         if room < 0:
             break
         kept.insert(0, message)
-    return [{"role": "system", "content": SYSTEM_PROMPT}, *kept, {"role": "user", "content": content}]
+    return [{"role": "system", "content": SYSTEM_PROMPT + design}, *kept, {"role": "user", "content": content}]
 
 
 async def generate_events(provider, request):
-    splitter = StreamSplitter()
+    splitter = StreamSplitter(file.name for file in request.files)
     started = time.perf_counter()
     first = None
     pieces = 0
+    written, name = {}, None  # the finished text of each file, for the repairs
+    longest = {}              # the longest text that this reply gave each file
+    design, add_base, thinking = "", False, False
     end = {"finish": "interrupted", "tokens": None}
     try:
-        messages = build_messages(request)
         files = [file.model_dump() for file in request.files]
+        if request.design and not isinstance(provider, DemoProvider):
+            design, add_base = plan(request.messages[-1].content, files)
+        messages = build_messages(request, design)
+        if add_base:
+            yield {"type": "file_start", "lang": "css", "name": BASE_NAME}
+            yield {"type": "code", "text": BASE_CSS}
+            yield {"type": "file_end"}
         async for item in provider.stream(messages, files, request.model):
             if "finish" in item:
                 end = item
                 continue
             first = first or time.perf_counter()
             pieces += 1
+            if "thinking" in item:
+                if not thinking:
+                    yield {"type": "thinking"}
+                thinking = True
+                continue
             for event in splitter.feed(item["text"]):
+                if event["type"] == "file_start":
+                    name = event["name"]
+                    longest[name] = max(longest.get(name, ""), written.get(name, ""), key=len)
+                    written[name] = ""
+                elif event["type"] == "code":
+                    written[name] += event["text"]
                 yield event
     except ModelError as error:
         for event in splitter.finish():
             yield event
         yield {"type": "error", "message": str(error)}
         return
+    cut_off = None
     for event in splitter.finish():
+        if event["type"] == "code":
+            written[name] += event["text"]
+        elif event.get("incomplete"):
+            cut_off = name
         yield event
+    # Models sometimes write a file and then show a few of its lines again as an
+    # example. Keep the whole file, not the example.
+    for file_name, text in longest.items():
+        if len(written[file_name]) < 0.45 * len(text):
+            written[file_name] = text
+            cut_off = None if cut_off == file_name else cut_off
+            yield {"type": "file_fix", "name": file_name, "content": text, "notes": ["kept the whole file, not a later excerpt"]}
     now = time.perf_counter()
     tokens = end["tokens"] or pieces
+    if design:
+        written.pop(cut_off, None)
+        old = {file["name"]: file["content"] for file in files}
+        if add_base:
+            old[BASE_NAME] = BASE_CSS
+        for fixed_name, content, notes in repair(written, old, request.polish or not has_page(files)):
+            yield {"type": "file_fix", "name": fixed_name, "content": content, "notes": notes}
     yield {
         "type": "done",
         "finish": end["finish"],
@@ -149,6 +203,15 @@ async def warm(body: WarmRequest, request: Request):
     except ModelError as error:
         raise HTTPException(502, str(error)) from error
     return {"ready": True}
+
+
+@app.post("/api/review")
+async def review(body: ReviewRequest, request: Request):
+    provider = request.app.state.provider
+    try:
+        return {"missing": await find_missing(provider, body.model, body.request, body.inventory)}
+    except ModelError as error:
+        raise HTTPException(502, str(error)) from error
 
 
 @app.post("/api/zip")

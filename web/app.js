@@ -1,10 +1,17 @@
+import { checkPage, shrunkFiles } from "./check.js";
 import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
+import { buildPage, mainPage } from "./page.js";
 import { streamReply } from "./stream.js";
 
 const $ = (id) => document.getElementById(id);
 const STORE = "fastcoder-session";
 const MODEL_STORE = "fastcoder-model";
+const IMPROVE = "Improve this page. Rewrite index.html only: make the headline shorter and more specific, " +
+  "replace general phrases with concrete details, and use hero, split, photo and dark so that no two sections " +
+  "next to each other look alike. Keep every id, every script and every feature. " +
+  "Change style.css only if the colours don't suit the subject.";
+const FIX_ROUNDS = 3;
 const STARTERS = [
   "Build a focus timer as a web page",
   "Write a Python script that totals a CSV column by group",
@@ -37,7 +44,7 @@ function load() {
 function drawMessage(message) {
   const node = document.createElement("div");
   node.className = `message ${message.role}${message.error ? " error" : ""}`;
-  message.text.trim().replace(/\n{3,}/g, "\n\n").split(/(`[^`\n]+`)/).forEach((part, index) => {
+  (message.label ?? message.text).trim().replace(/\n{3,}/g, "\n\n").split(/(`[^`\n]+`)/).forEach((part, index) => {
     if (index % 2) {
       const code = document.createElement("code");
       code.textContent = part.slice(1, -1);
@@ -53,6 +60,18 @@ function drawMessage(message) {
     link.textContent = name === writing && message === state.messages.at(-1) ? `Writing ${name}` : `Open ${name}`;
     link.onclick = () => openFile(name);
     node.append(link);
+  }
+  if (message.fixes?.length) {
+    const note = document.createElement("p");
+    note.className = "fixes";
+    note.textContent = `Fixed automatically\n${message.fixes.join("\n")}`;
+    node.append(note);
+  }
+  if (message.check) {
+    const note = document.createElement("p");
+    note.className = "fixes";
+    note.textContent = message.check;
+    node.append(note);
   }
   if (!node.childNodes.length) node.textContent = "Waiting for the first word";
   return node;
@@ -90,6 +109,8 @@ function drawLastMessage() {
 // ---------- Files ----------
 
 const currentFiles = () => Object.entries(state.files).map(([name, { content }]) => ({ name, content }));
+
+const fileTexts = () => Object.fromEntries(Object.entries(state.files).map(([name, { content }]) => [name, content]));
 
 function replaceFile(name, content) {
   const old = state.files[name];
@@ -135,6 +156,8 @@ function drawCode() {
   $("editor").hidden = !file || previewing;
   $("frame").hidden = !file || !previewing;
   $("copy").disabled = $("download").disabled = !file;
+  $("improve").hidden = !Object.keys(state.files).some((name) => /\.html?$/i.test(name));
+  $("improve").disabled = Boolean(running);
   $("download-all").hidden = Object.keys(state.files).length < 2;
   $("undo").disabled = !file?.history.length || Boolean(running);
   $("preview").disabled = !file || !/\.html?$/i.test(state.active) || state.active === writing;
@@ -177,26 +200,7 @@ function setPreview(on) {
   previewing = on;
   $("preview").ariaPressed = String(on);
   if (!on) { $("frame").removeAttribute("srcdoc"); return; }
-  // Put the page's own CSS and JS files inline, because the preview has no server.
-  const page = new DOMParser().parseFromString(state.files[state.active].content, "text/html");
-  const local = (path) => state.files[path?.replace(/^\.?\//, "")]?.content;
-  for (const link of page.querySelectorAll('link[rel="stylesheet"]')) {
-    const css = local(link.getAttribute("href"));
-    if (css === undefined) continue;
-    const style = page.createElement("style");
-    style.textContent = css;
-    link.replaceWith(style);
-  }
-  for (const script of page.querySelectorAll("script[src]")) {
-    const js = local(script.getAttribute("src"));
-    if (js === undefined) continue;
-    const inline = page.createElement("script");
-    // Module scripts wait for the page to be parsed; plain inline ones do not.
-    inline.type = script.defer || script.type === "module" ? "module" : "text/javascript";
-    inline.textContent = js.replaceAll("</script", "<\\/script");
-    script.replaceWith(inline);
-  }
-  $("frame").srcdoc = `<!doctype html>${page.documentElement.outerHTML}`;
+  $("frame").srcdoc = buildPage(fileTexts(), state.active);
 }
 
 // ---------- Speed trace ----------
@@ -234,6 +238,9 @@ function setRunning(controller) {
 
 function handle(event, reply) {
   switch (event.type) {
+    case "thinking":
+      $("speed").textContent = "Thinking";
+      break;
     case "chat":
       countPiece(event.text.length);
       reply.text += event.text;
@@ -254,6 +261,11 @@ function handle(event, reply) {
       writing = null;
       drawCode();
       break;
+    case "file_fix":
+      state.files[event.name].content = event.content;
+      reply.fixes = [...(reply.fixes ?? []), `${event.name}: ${event.notes.join(", ")}`];
+      drawCode();
+      break;
     case "error":
       state.messages.push({ role: "assistant", text: event.message, error: true });
       drawChat();
@@ -271,22 +283,23 @@ function handle(event, reply) {
   }
 }
 
-async function generate(text) {
-  text = text.trim();
-  if (!text || running) return;
-  // Errors are only for the person. File names stand in for code that is sent below.
+// Ask the model once. Returns "done", "partial", "stopped" or "failed".
+async function askModel(text, { polish = false, label } = {}) {
+  let outcome = "failed";
+  // Errors are only for the person. The code itself is sent below, as the current files.
   const history = state.messages
     .filter((message) => !message.error && (message.text || message.files?.length))
-    .map(({ role, text: said, files }) => ({
+    .map(({ role, text: said }) => ({
       role,
-      content: files?.length ? `${said.trim()}\n(Wrote ${files.join(", ")})` : said,
+      content: said.trim() || "Done.",
     }));
   const reply = { role: "assistant", text: "", files: [] };
-  state.messages.push({ role: "user", text }, reply);
+  state.messages.push({ role: "user", text, label }, reply);
   const body = {
     messages: [...history, { role: "user", content: text }],
     files: currentFiles(),
     model: demo ? null : $("model").value,
+    polish,
   };
   setRunning(new AbortController());
   Object.assign(trace, { buckets: [], started: performance.now() });
@@ -299,10 +312,12 @@ async function generate(text) {
     for await (const event of streamReply(body, running.signal)) {
       if (event.type === "file_start") $("speed").textContent = `Writing ${event.name}`;
       handle(event, reply);
+      if (event.type === "done") outcome = ["length", "interrupted"].includes(event.finish) ? "partial" : "done";
       if (event.type !== "error") queuePaint();
     }
   } catch (error) {
     if (error.name === "AbortError") {
+      outcome = "stopped";
       reply.text += writing ? `\n\nStopped. ${writing} is incomplete.` : "\n\nStopped.";
       $("speed").textContent = "Stopped";
     } else {
@@ -319,6 +334,137 @@ async function generate(text) {
     drawTrace();
     drawChat();
     drawCode();
+    save();
+  }
+  return outcome;
+}
+
+// Test the page. Returns what checkPage does.
+async function testPage() {
+  const controller = new AbortController();
+  setRunning(controller);
+  $("speed").textContent = "Testing the page";
+  try {
+    return await checkPage(fileTexts(), controller.signal);
+  } finally {
+    setRunning(null);
+    $("speed").textContent = controller.signal.aborted ? "Stopped" : "Tested the page";
+    drawCode();
+  }
+}
+
+function note(text) {
+  state.messages.findLast((message) => message.role === "assistant" && !message.error).check = text;
+  drawChat();
+  save();
+}
+
+const list = (problems) => problems.map((problem) => `- ${problem}`).join("\n");
+
+function restore(files) {
+  state.files = files;
+  if (!files[state.active]) state.active = Object.keys(files)[0];
+  drawCode();
+}
+
+// Ask the model what the request wanted that isn't on the page.
+async function findMissing(request, inventory) {
+  const controller = new AbortController();
+  setRunning(controller);
+  $("speed").textContent = "Checking that nothing is missing";
+  try {
+    const response = await fetch("/api/review", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request, inventory, model: $("model").value }),
+      signal: controller.signal,
+    });
+    if (!response.ok) return [];
+    return (await response.json()).missing.map((thing) => `Missing from the page: ${thing}`);
+  } catch {
+    return []; // the page works, so a failed review doesn't matter
+  } finally {
+    setRunning(null);
+    $("speed").textContent = controller.signal.aborted ? "Stopped" : "Checked the page";
+    drawCode();
+  }
+}
+
+// Put back files that came back as fragments, test the page, then look for missing parts.
+async function inspect(before, request) {
+  const fragments = shrunkFiles(before, fileTexts());
+  for (const name of fragments) {
+    state.files[name].content = before[name];
+    state.files[name].history.pop();
+  }
+  const tested = await testPage();
+  if (!tested) return null;
+  const works = !tested.problems.length;
+  const problems = works && !fragments.length && request ? await findMissing(request, tested.inventory) : tested.problems;
+  return { problems, fragments, works };
+}
+
+const isEmptyPage = (problems) => problems.some((problem) => problem.includes("is empty after"));
+
+// Write, test, and let the model repair what the test finds. One crash hides the
+// next, so a repair counts as progress when an old problem is gone, even if a new
+// one shows up. Repairs that make no progress, or that empty the page, are undone.
+async function generate(text, polish = false) {
+  text = text.trim();
+  if (!text || running) return;
+  const start = fileTexts();
+  const isChange = Boolean(mainPage(state.files)) && !text.endsWith("?");
+  if (await askModel(text, { polish }) !== "done" || demo) return;
+  if (isChange && !state.messages.at(-1).files?.length) {
+    const retry = `You didn't write any code. Do this request now, and write the complete files that change:\n${text}`;
+    if (await askModel(retry, { polish, label: "Automatic retry, because the reply had no code" }) !== "done") return;
+  }
+  if (!state.messages.at(-1).files?.length || !mainPage(state.files)) return;
+  const goal = polish ? "" : text;
+  let result = await inspect(start, goal);
+  if (!result) return;
+  let { problems, fragments } = result;
+  let working = result.works ? structuredClone(state.files) : null; // the last version without errors
+  if (!problems.length && !fragments.length) { note("Tested the page: it works and nothing is missing."); return; }
+  for (let round = 1; round <= FIX_ROUNDS && (problems.length || fragments.length); round += 1) {
+    const whole = fragments.map((name) => `Your last reply had only a part of ${name}, so I didn't use it. Write all of ${name}, from the first line to the last, with the change in it`);
+    const todo = [...whole, ...problems];
+    note(`Tested the page and found:\n${list(fragments.map((name) => `only a part of ${name} was written, so the earlier file is back`).concat(problems))}`);
+    const saved = structuredClone(state.files);
+    const before = fileTexts();
+    const outcome = await askModel(
+      `I tested the page after this request: "${text}"\n\nI found these problems:\n${list(todo)}\n\nFix them all, so that the ` +
+      "request is fully done. The ids in the HTML and in the JavaScript must match: add the missing elements to index.html " +
+      "if a feature needs them. Keep every feature and the design. For each file you change, write the complete file, not " +
+      "only the changed lines, under the same name. Don't write any other code blocks.",
+      { label: `Automatic fix, try ${round} of ${FIX_ROUNDS}` },
+    );
+    if (outcome !== "done") {
+      restore(saved);
+      note("The fix didn't finish, so the version before it is back.");
+      return;
+    }
+    result = await inspect(before, goal);
+    if (!result) return;
+    fragments = result.fragments;
+    const left = result.problems;
+    const progress = result.works || problems.some((problem) => !left.includes(problem));
+    if (fragments.length || !progress || (isEmptyPage(left) && !isEmptyPage(problems))) {
+      restore(saved);
+      note("This fix didn't help, so the version before it is back.");
+    } else {
+      problems = left;
+      if (result.works) working = structuredClone(state.files);
+      if (!left.length) note("Tested again: it works and nothing is missing.");
+    }
+  }
+  if (problems.length || fragments.length) {
+    const wasWorking = working && JSON.stringify(working) !== JSON.stringify(state.files) && !result.works;
+    if (wasWorking) restore(working);
+    const open = problems.length ? `I couldn't fix everything:\n${list(problems)}` : "The model kept writing only part of a file, so that change isn't in the page.";
+    const kept = wasWorking ? "\n\nThe last version that runs without errors is back." : "";
+    state.messages.push({ role: "assistant", text: `${open}${kept}\n\nAsk again with a smaller request, or choose a larger model at the top.`, error: true });
+    drawChat();
     save();
   }
 }
@@ -379,6 +525,7 @@ $("undo").onclick = () => {
   save();
 };
 $("preview").onclick = () => { setPreview(!previewing); drawCode(); };
+$("improve").onclick = () => { show("chat"); generate(IMPROVE, true); };
 $("copy").onclick = async () => {
   try {
     await navigator.clipboard.writeText(state.files[state.active].content);

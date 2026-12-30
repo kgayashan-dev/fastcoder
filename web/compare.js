@@ -66,12 +66,17 @@ async function runLane(lane, prompt, files, signal) {
   lane.status.textContent = "Reading the request";
   const body = { messages: [{ role: "user", content: prompt }], files, model };
   for await (const event of streamReply(body, signal)) {
-    if (event.type === "file_start") {
+    if (event.type === "thinking") {
+      lane.status.textContent = "Thinking";
+    } else if (event.type === "file_start") {
       lane.files = lane.files.filter(({ name }) => name !== event.name);
       lane.files.push({ name: event.name, content: "" });
       lane.status.textContent = `Writing ${event.name}`;
     } else if (event.type === "code") {
       lane.files.at(-1).content += event.text;
+      drawCode(lane);
+    } else if (event.type === "file_fix") {
+      lane.files.find(({ name }) => name === event.name).content = event.content;
       drawCode(lane);
     } else if (event.type === "error") {
       throw new Error(event.message);

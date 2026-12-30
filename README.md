@@ -25,6 +25,28 @@ the environment variable `OLLAMA_CONTEXT_LENGTH=16384` before you start Ollama.
 
 Pull a second model to choose between them at the top of the chat panel.
 
+### Better-looking pages
+
+For a new web page, Fastcoder adds `base.css`, a tested stylesheet with layout, buttons,
+cards and a drawer, and gives the model a short design guide. The model then sets the
+colours and fonts in `style.css`. After each reply, `server/design/repair.py` fixes
+common mistakes without asking the model again: styles that fight with `base.css`,
+pictures that don't exist, a lost theme and unreadable colours. The chat lists what it
+fixed. "Improve design" asks for a second pass on the look.
+Edit `server/design/` to change the guide or the base styles to your own taste.
+
+A larger model has a better eye. If your computer has the memory, try
+`qwen2.5-coder:14b` (9 GB) or `qwen3-coder:30b` (19 GB, needs about 32 GB of memory).
+
+### The agent tests its own work
+
+After it writes a web page, Fastcoder opens it in a hidden sandbox at phone width, presses
+the buttons and collects errors, such as a script that uses an element that isn't there.
+It sends the errors back to the model for up to three repairs. It undoes a repair that
+makes no progress, empties the page, or replaces a file with only a part of it. When the
+page runs, it also asks the model to compare your request with a list of what is really
+on the page (`server/review.py`), to catch features that were left out. The code is in `web/check.js`.
+
 ### Compare two models
 
 "Compare models" sends one request to two models and shows the speed and the code of
@@ -40,7 +62,7 @@ For any other server that speaks the OpenAI format, set these before you start:
 | `MODEL_BASE_URL` | For example `http://localhost:8001/v1` |
 | `MODEL_NAME` | The model's name on that server. Also picks one of several Ollama models |
 | `MODEL_API_KEY` | Only if the server needs a key. It stays on the server side |
-| `MAX_TOKENS` | Longest reply, 4096 by default |
+| `MAX_TOKENS` | Longest reply, 16384 by default |
 | `MAX_CONTEXT_CHARS` | Most text sent to the model, 60000 characters by default |
 | `ALLOWED_HOSTS` | Host names the app answers to, `localhost,127.0.0.1` by default |
 | `DEMO=1` | Forces the demo |

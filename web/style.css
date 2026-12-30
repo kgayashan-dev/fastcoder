@@ -37,6 +37,8 @@ select { font: inherit; color: inherit; background: var(--paper); border: 1px so
 .message.user { align-self: flex-end; background: var(--deep); color: var(--foam); padding: 9px 13px; border-radius: 12px 12px 2px 12px; }
 .message.error { border-left: 3px solid #b3352b; padding-left: 11px; }
 .message code { font-family: var(--code-font); font-size: .9em; background: #cbd9dc; padding: 1px 4px; border-radius: 3px; }
+.fixes { margin: 10px 0 0; font-size: 13px; color: var(--soft-ink); }
+.test-frame { position: fixed; left: -9999px; width: 390px; height: 800px; border: 0; }
 .filelink { display: block; margin-top: 8px; padding: 0; text-align: left; text-decoration: underline; text-underline-offset: 3px; }
 .starters { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .starters p { margin: 0 0 6px; color: var(--soft-ink); }
@@ -99,7 +101,7 @@ select { font: inherit; color: inherit; background: var(--paper); border: 1px so
 .lane-status { margin: 0; font-size: 13px; min-height: 20px; }
 .lane pre { flex: 1; min-height: 0; margin: 0; overflow: auto; padding: 12px 14px; border-radius: 6px; background: var(--deep); color: var(--foam); font: 13px/20px var(--code-font); tab-size: 4; }
 
-@media (max-width: 1000px) { .code header { flex-direction: column; } #tabs { min-height: 42px; } .tools { padding: 4px 8px; } }
+@media (max-width: 1000px) { .code header { flex-direction: column; } #tabs { min-height: 42px; } .tools { padding: 4px 8px; flex-wrap: wrap; } }
 @media (max-width: 760px) {
   body { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
   .views { display: flex; background: var(--deeper); color: var(--foam); }

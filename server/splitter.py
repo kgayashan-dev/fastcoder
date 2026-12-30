@@ -28,7 +28,16 @@ EXTENSIONS = {
 }
 
 
-def parse_info(info):
+def default_name(lang, existing):
+    """A name for a block without one: the project's only file of that kind, if any."""
+    extension = EXTENSIONS.get(lang, "txt")
+    same_kind = [name for name in existing if name.endswith(f".{extension}") and name != "base.css"]
+    if len(same_kind) == 1:
+        return same_kind[0]
+    return "index.html" if lang == "html" else f"main.{extension}"
+
+
+def parse_info(info, existing=()):
     """'python path=src/app.py' or 'python src/app.py' -> (language, filename)."""
     parts = info.strip().split(None, 1)
     if not parts:
@@ -38,12 +47,13 @@ def parse_info(info):
         lang, rest = lang.split(":", 1)
     name = re.sub(r"^(path|file|filename|title|name)\s*=\s*", "", rest).strip("\"' ")
     if not name:
-        name = "index.html" if lang == "html" else f"main.{EXTENSIONS.get(lang, 'txt')}"
+        name = default_name(lang, existing)
     return lang, name
 
 
 class StreamSplitter:
-    def __init__(self):
+    def __init__(self, existing=()):
+        self.existing = list(existing)  # file names in the project
         self.line = ""        # held-back start of the current line
         self.at_start = True  # nothing from the current line has been sent yet
         self.fence = 0        # backticks in the open fence; 0 means prose
@@ -71,7 +81,9 @@ class StreamSplitter:
         match = FENCE_OPEN.match(line.rstrip("\r\n"))
         if match and not self.fence:
             self.fence = len(match[1])
-            lang, name = parse_info(match[2])
+            lang, name = parse_info(match[2], self.existing)
+            if name not in self.existing:
+                self.existing.append(name)
             events.append({"type": "file_start", "lang": lang, "name": name})
         elif match and len(match[1]) >= self.fence and not match[2].strip():
             self.fence = 0

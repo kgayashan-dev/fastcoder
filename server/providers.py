@@ -1,5 +1,5 @@
 """Where tokens come from. Each provider is an async generator that yields
-{"text": ...} pieces and then one {"finish": reason, "tokens": count or None}.
+{"text": ...} pieces (or {"thinking": True} while the model reasons) and then one {"finish": reason, "tokens": count or None}.
 """
 
 import asyncio
@@ -81,7 +81,7 @@ class OpenAICompatibleProvider:
             "stream": True,
             "stream_options": {"include_usage": True},
             "temperature": float(os.getenv("TEMPERATURE", "0.2")),
-            "max_tokens": int(os.getenv("MAX_TOKENS", "4096")),
+            "max_tokens": int(os.getenv("MAX_TOKENS", "16384")),
         }
         finish, tokens = None, None
         timeout = httpx.Timeout(300, connect=10)  # the first load can be slow
@@ -103,7 +103,10 @@ class OpenAICompatibleProvider:
                         raise ModelError(f"The model server reported: {chunk['error']}")
                     tokens = (chunk.get("usage") or {}).get("completion_tokens", tokens)
                     for choice in chunk.get("choices") or []:
-                        text = (choice.get("delta") or {}).get("content")
+                        delta = choice.get("delta") or {}
+                        if delta.get("reasoning") or delta.get("reasoning_content"):
+                            yield {"thinking": True}
+                        text = delta.get("content")
                         if text:
                             yield {"text": text}
                         finish = choice.get("finish_reason") or finish
