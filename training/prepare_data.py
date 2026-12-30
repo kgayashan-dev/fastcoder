@@ -23,7 +23,7 @@ from server.splitter import EXTENSIONS
 FENCE = re.compile(r"```([\w+#]*)[^\n]*\n(.*?)\n?```", re.S)
 
 
-def to_example(row, min_score):
+def to_examin_score):
     """One training example, or None if the row isn't good enough."""
     question, answer = row["input"].strip(), row["output"].strip()
     score = row.get("average_test_score")

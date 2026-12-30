@@ -40,8 +40,9 @@ A larger model has a better eye. If your computer has the memory, try
 
 ### The agent tests its own work
 
-After it writes a web page, Fastcoder opens it in a hidden sandbox at phone width, presses
-the buttons and collects errors, such as a script that uses an element that isn't there.
+After it writes a web page, Fastcoder opens it in a hidden sandbox at phone width, uses it
+like a visitor: it searches, sorts, adds products to the cart and presses the buttons. It
+collects errors, controls that do nothing, and wrong items in the cart.
 It sends the errors back to the model for up to three repairs. It undoes a repair that
 makes no progress, empties the page, or replaces a file with only a part of it. When the
 page runs, it also asks the model to compare your request with a list of what is really

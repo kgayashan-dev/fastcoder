@@ -1,5 +1,6 @@
 """Web server: serves the interface and streams model output to it."""
 
+import asyncio
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from .providers import DemoProvider, ModelError, choose_provider
 from .review import find_missing
 from .splitter import StreamSplitter
 
+REVIEW_SECONDS = 60
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "60000"))
 
 SYSTEM_PROMPT = """You are a code generator. Reply with one or two sentences of \
@@ -209,7 +211,10 @@ async def warm(body: WarmRequest, request: Request):
 async def review(body: ReviewRequest, request: Request):
     provider = request.app.state.provider
     try:
-        return {"missing": await find_missing(provider, body.model, body.request, body.inventory)}
+        search = find_missing(provider, body.model, body.request, body.inventory)
+        return {"missing": await asyncio.wait_for(search, REVIEW_SECONDS)}
+    except asyncio.TimeoutError:
+        return {"missing": []}  # the page works, so don't keep the user waiting
     except ModelError as error:
         raise HTTPException(502, str(error)) from error
 
