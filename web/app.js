@@ -1,7 +1,10 @@
+import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
+import { streamReply } from "./stream.js";
 
 const $ = (id) => document.getElementById(id);
 const STORE = "fastcoder-session";
+const MODEL_STORE = "fastcoder-model";
 const STARTERS = [
   "Build a focus timer as a web page",
   "Write a Python script that totals a CSV column by group",
@@ -13,6 +16,7 @@ let running = null;      // AbortController while a reply is streaming
 let writing = null;      // name of the file being written now
 let previewing = false;
 let demo = false;
+let models = [];
 let paintQueued = false;
 
 // ---------- Session ----------
@@ -83,6 +87,24 @@ function drawLastMessage() {
   if (atBottom) log.scrollTop = log.scrollHeight;
 }
 
+// ---------- Files ----------
+
+const currentFiles = () => Object.entries(state.files).map(([name, { content }]) => ({ name, content }));
+
+function replaceFile(name, content) {
+  const old = state.files[name];
+  const history = old ? [...old.history, old.content].slice(-10) : [];
+  state.files[name] = { content, history };
+}
+
+function saveAs(blob, name) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 // ---------- Code panel ----------
 
 function openFile(name) {
@@ -113,6 +135,7 @@ function drawCode() {
   $("editor").hidden = !file || previewing;
   $("frame").hidden = !file || !previewing;
   $("copy").disabled = $("download").disabled = !file;
+  $("download-all").hidden = Object.keys(state.files).length < 2;
   $("undo").disabled = !file?.history.length || Boolean(running);
   $("preview").disabled = !file || !/\.html?$/i.test(state.active) || state.active === writing;
   drawTabs();
@@ -205,7 +228,8 @@ function setRunning(controller) {
   running = controller;
   $("send").textContent = running ? "Stop" : "Generate";
   $("send").classList.toggle("stop", Boolean(running));
-  $("clear").disabled = Boolean(running);
+  $("clear").disabled = $("compare").disabled = Boolean(running);
+  $("model").disabled = Boolean(running) || models.length < 2;
 }
 
 function handle(event, reply) {
@@ -214,17 +238,14 @@ function handle(event, reply) {
       countPiece(event.text.length);
       reply.text += event.text;
       break;
-    case "file_start": {
-      const old = state.files[event.name];
-      const history = old ? [...old.history, old.content].slice(-10) : [];
-      state.files[event.name] = { content: "", history };
+    case "file_start":
+      replaceFile(event.name, "");
       if (!reply.files.includes(event.name)) reply.files.push(event.name);
       writing = state.active = event.name;
       setPreview(false);
       drawCode();
       show("code");
       break;
-    }
     case "code":
       countPiece(event.text.length);
       state.files[writing].content += event.text;
@@ -264,7 +285,8 @@ async function generate(text) {
   state.messages.push({ role: "user", text }, reply);
   const body = {
     messages: [...history, { role: "user", content: text }],
-    files: Object.entries(state.files).map(([name, { content }]) => ({ name, content })),
+    files: currentFiles(),
+    model: demo ? null : $("model").value,
   };
   setRunning(new AbortController());
   Object.assign(trace, { buckets: [], started: performance.now() });
@@ -273,31 +295,12 @@ async function generate(text) {
   drawChat();
   $("log").scrollTop = $("log").scrollHeight;
   drawCode();
-  let finished = false;
   try {
-    const response = await fetch("/api/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: running.signal,
-    });
-    if (!response.ok) throw new Error(`The server answered ${response.status}.`);
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-    let rest = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      const lines = (rest + value).split("\n");
-      rest = lines.pop();
-      for (const line of lines) {
-        const event = JSON.parse(line);
-        if (event.type === "file_start") $("speed").textContent = `Writing ${event.name}`;
-        handle(event, reply);
-        finished ||= event.type === "done" || event.type === "error";
-      }
-      if (!state.messages.at(-1).error) queuePaint();
+    for await (const event of streamReply(body, running.signal)) {
+      if (event.type === "file_start") $("speed").textContent = `Writing ${event.name}`;
+      handle(event, reply);
+      if (event.type !== "error") queuePaint();
     }
-    if (!finished) throw new Error("The connection to the server was lost.");
   } catch (error) {
     if (error.name === "AbortError") {
       reply.text += writing ? `\n\nStopped. ${writing} is incomplete.` : "\n\nStopped.";
@@ -386,11 +389,24 @@ $("copy").onclick = async () => {
   setTimeout(() => { $("copy").textContent = "Copy"; }, 1500);
 };
 $("download").onclick = () => {
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([state.files[state.active].content], { type: "text/plain" }));
-  link.download = state.active.split("/").pop();
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  const content = new Blob([state.files[state.active].content], { type: "text/plain" });
+  saveAs(content, state.active.split("/").pop());
+};
+$("download-all").onclick = async () => {
+  try {
+    const response = await fetch("/api/zip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ files: currentFiles() }),
+    });
+    if (!response.ok) throw new Error();
+    saveAs(await response.blob(), "fastcoder-files.zip");
+  } catch {
+    $("speed").textContent = "Download failed. Check that the Fastcoder server is running.";
+  }
+};
+$("model").onchange = () => {
+  try { localStorage.setItem(MODEL_STORE, $("model").value); } catch { /* not remembered */ }
 };
 $("clear").onclick = () => {
   if (state.messages.length && !confirm("Start a new chat? This removes the messages and files here.")) return;
@@ -405,10 +421,35 @@ $("clear").onclick = () => {
 load();
 drawChat();
 drawCode();
-try {
-  const status = await (await fetch("/api/status")).json();
-  demo = status.provider === "demo";
-  $("model").textContent = demo ? "Demo, no model connected" : status.model;
-} catch {
-  $("model").textContent = "Server not reachable";
+
+async function loadModels() {
+  const select = $("model");
+  try {
+    const status = await (await fetch("/api/status")).json();
+    demo = status.provider === "demo";
+    models = demo ? [] : status.models;
+    let wanted = select.value;
+    try { wanted = localStorage.getItem(MODEL_STORE) ?? wanted; } catch { /* use the default */ }
+    select.replaceChildren(...(demo ? ["Demo, no model connected"] : models).map((name) => new Option(name)));
+    if (models.includes(wanted)) select.value = wanted;
+  } catch {
+    models = [];
+    select.replaceChildren(new Option("Server not reachable"));
+  }
+  select.disabled = Boolean(running) || models.length < 2;
 }
+
+const openCompare = setUpCompare({
+  currentFiles,
+  useFiles(files) {
+    for (const { name, content } of files) replaceFile(name, content);
+    openFile(files.at(-1).name);
+    save();
+  },
+});
+$("compare").onclick = async () => {
+  await loadModels(); // a model may have been installed since the page opened
+  const last = state.messages.findLast((message) => message.role === "user")?.text;
+  openCompare({ models, demo, chosen: $("model").value, prompt: $("prompt").value.trim() || last || STARTERS[1] });
+};
+await loadModels();

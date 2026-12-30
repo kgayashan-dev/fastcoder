@@ -1,13 +1,15 @@
 """Web server: serves the interface and streams model output to it."""
 
+import io
 import json
 import os
 import time
+import zipfile
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from fastapi import FastAPI, Request
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -44,6 +46,15 @@ class CodeFile(BaseModel):
 class GenerateRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     files: list[CodeFile] = []
+    model: str | None = None  # None means the default model
+
+
+class WarmRequest(BaseModel):
+    model: str
+
+
+class ZipRequest(BaseModel):
+    files: list[CodeFile] = Field(min_length=1)
 
 
 def build_messages(request):
@@ -79,7 +90,7 @@ async def generate_events(provider, request):
     try:
         messages = build_messages(request)
         files = [file.model_dump() for file in request.files]
-        async for item in provider.stream(messages, files):
+        async for item in provider.stream(messages, files, request.model):
             if "finish" in item:
                 end = item
                 continue
@@ -100,6 +111,7 @@ async def generate_events(provider, request):
         "type": "done",
         "finish": end["finish"],
         "tokens": tokens,
+        "seconds": round(now - started, 2),
         "first_token_seconds": round((first or now) - started, 3),
         "tokens_per_second": round(tokens / max(now - (first or now), 1e-3), 1) if first else 0,
     }
@@ -123,7 +135,31 @@ app.add_middleware(
 @app.get("/api/status")
 async def status(request: Request):
     provider = request.app.state.provider
-    return {"provider": provider.name, "model": provider.model}
+    return {
+        "provider": provider.name,
+        "model": provider.model,
+        "models": await provider.models(),
+    }
+
+
+@app.post("/api/warm")
+async def warm(body: WarmRequest, request: Request):
+    try:
+        await request.app.state.provider.warm(body.model)
+    except ModelError as error:
+        raise HTTPException(502, str(error)) from error
+    return {"ready": True}
+
+
+@app.post("/api/zip")
+async def zip_files(body: ZipRequest):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for file in body.files:
+            # The model chose these names, so keep them inside the unpacked folder.
+            parts = [p for p in PurePosixPath(file.name.replace("\\", "/")).parts if p not in ("/", "..")]
+            archive.writestr("/".join(parts) or "file.txt", file.content)
+    return Response(buffer.getvalue(), media_type="application/zip")
 
 
 @app.post("/api/generate")

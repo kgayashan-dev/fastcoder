@@ -22,7 +22,13 @@ class DemoProvider:
     name = "demo"
     model = "scripted replies"
 
-    async def stream(self, messages, files):
+    async def models(self):
+        return [self.model]
+
+    async def warm(self, model):
+        pass
+
+    async def stream(self, messages, files, model=None):
         reply = demo_reply(messages[-1]["content"], files)
         pieces = re.findall(r"\s*\S{1,6}", reply) + ["\n"]
         for piece in pieces:
@@ -41,9 +47,36 @@ class OpenAICompatibleProvider:
         self.model = model
         self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
-    async def stream(self, messages, files):
+    async def models(self):
+        """The models on the server now, with the default first."""
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                response = await client.get(f"{self.base_url}/models", headers=self.headers)
+            names = [entry["id"] for entry in response.json()["data"]]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            names = []
+        others = sorted(n for n in names if n != self.model and "embed" not in n)
+        return [self.model, *others]
+
+    async def warm(self, model):
+        """Load a model into memory with a one-token request, so that a speed
+        measurement doesn't include the loading time."""
+        body = {"model": model or self.model, "max_tokens": 1,
+                "messages": [{"role": "user", "content": "Hi"}]}
+        try:
+            async with httpx.AsyncClient(timeout=300) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions", json=body, headers=self.headers)
+        except httpx.HTTPError as error:
+            raise ModelError(
+                f"Can't reach the model at {self.base_url} ({type(error).__name__})."
+            ) from error
+        if response.status_code != 200:
+            raise ModelError(f"The model server answered {response.status_code}: {response.text[:300]}")
+
+    async def stream(self, messages, files, model=None):
         body = {
-            "model": self.model,
+            "model": model or self.model,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},

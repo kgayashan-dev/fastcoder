@@ -16,7 +16,7 @@
   <section class="chat" aria-label="Chat">
     <header>
       <h1>Fastcoder</h1>
-      <span id="model">Connecting</span>
+      <select id="model" aria-label="Model" disabled><option>Connecting</option></select>
       <button type="button" id="clear" class="quiet">New chat</button>
     </header>
     <div id="log" role="log" tabindex="0" aria-label="Messages"></div>
@@ -24,7 +24,7 @@
       <label for="prompt" class="hidden">What should the code do?</label>
       <textarea id="prompt" rows="3" placeholder="Describe the code you want, or a change to the open files"></textarea>
       <div class="actions">
-        <span>Enter sends, Shift+Enter adds a line</span>
+        <button type="button" id="compare" class="quiet">Compare models</button>
         <button id="send" type="submit">Generate</button>
       </div>
     </form>
@@ -40,6 +40,7 @@
         <button type="button" id="preview" aria-pressed="false">Preview</button>
         <button type="button" id="copy">Copy</button>
         <button type="button" id="download">Download</button>
+        <button type="button" id="download-all" hidden>Download all</button>
       </div>
     </header>
     <div class="stage">
@@ -58,6 +59,21 @@
       <span id="speed" role="status">Ready</span>
     </footer>
   </section>
+  <dialog id="arena" aria-labelledby="arena-title">
+    <form id="arena-form">
+      <header>
+        <h2 id="arena-title">Compare models</h2>
+        <button type="button" id="arena-close" class="quiet">Close</button>
+      </header>
+      <label for="arena-prompt">Request for both models</label>
+      <textarea id="arena-prompt" rows="2" required></textarea>
+      <div class="arena-start">
+        <p id="arena-note"></p>
+        <button type="submit" id="arena-run">Run comparison</button>
+      </div>
+      <div class="lanes" id="lanes"></div>
+    </form>
+  </dialog>
   <script type="module" src="app.js"></script>
 </body>
 </html>

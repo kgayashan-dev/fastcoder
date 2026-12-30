@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import random
+import zipfile
 
 import httpx
 import pytest
@@ -130,3 +132,40 @@ def test_model_server_down(monkeypatch):
         raise httpx.ConnectError("refused")
     assert "Check that the model server is running" in collect(down, monkeypatch)[-1]["message"]
     assert "404" in collect(lambda r: httpx.Response(404, text="no model"), monkeypatch)[-1]["message"]
+
+
+def test_model_choice_and_list(monkeypatch):
+    asked = []
+
+    def handler(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "z"}, {"id": "m"}, {"id": "nomic-embed"}]})
+        asked.append(json.loads(req.content))
+        return httpx.Response(200, text="data: [DONE]\n\n")
+
+    monkeypatch.setattr(
+        providers.httpx, "AsyncClient",
+        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+
+    async def go():
+        provider = OpenAICompatibleProvider("http://model/v1", "m")
+        assert await provider.models() == ["m", "z"]
+        for model in (None, "z"):
+            async for _ in generate_events(provider, request(model=model)):
+                pass
+        await provider.warm("z")
+
+    asyncio.run(go())
+    assert [body["model"] for body in asked] == ["m", "z", "z"]
+    assert asked[-1]["max_tokens"] == 1
+
+
+def test_zip_keeps_names_inside_the_folder(monkeypatch):
+    monkeypatch.setenv("DEMO", "1")
+    files = [{"name": "src/a.py", "content": "é"}, {"name": "../../etc/x", "content": "1"},
+             {"name": "/b.txt", "content": "2"}]
+    with TestClient(app) as client:
+        data = client.post("/api/zip", json={"files": files}).content
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    assert archive.namelist() == ["src/a.py", "etc/x", "b.txt"]
+    assert archive.read("src/a.py").decode() == "é"

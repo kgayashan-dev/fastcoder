@@ -8,7 +8,7 @@ It works with any open model, and includes the scripts to train your own.
 You need Python 3.10 or newer. From this folder:
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv            # Windows: python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python -m uvicorn server.app:app --port 8000
@@ -22,6 +22,16 @@ Install [Ollama](https://ollama.com), then run `ollama pull qwen2.5-coder:7b` (a
 4.7 GB download; use `qwen2.5-coder:1.5b` on a small machine). Restart Fastcoder and
 it finds the model. Ollama's default context can be too short for whole files, so set
 the environment variable `OLLAMA_CONTEXT_LENGTH=16384` before you start Ollama.
+
+Pull a second model to choose between them at the top of the chat panel.
+
+### Compare two models
+
+"Compare models" sends one request to two models and shows the speed and the code of
+each. The models run one after the other, and each one is loaded before its clock
+starts, so they don't slow each other down. "Use this code" puts a result in the editor.
+
+For a pass rate, run `python training/evaluate.py --model NAME` once for each model.
 
 For any other server that speaks the OpenAI format, set these before you start:
 

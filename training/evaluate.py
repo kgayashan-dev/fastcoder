@@ -1,6 +1,7 @@
 """Score the model behind the running app: does its code pass tests, and how fast?
 
     python training/evaluate.py                       # 8 small built-in problems
+    python training/evaluate.py --model qwen2.5-coder:1.5b
     python training/evaluate.py --humaneval 164       # the HumanEval benchmark
 
 This runs code that a model wrote. There is a time limit but no sandbox, so use a
@@ -36,10 +37,10 @@ PROBLEMS = [
 ]
 
 
-def ask(url, prompt):
+def ask(url, prompt, model):
     """Return the Python code of the reply and its statistics."""
     code, name, done = "", "", None
-    body = {"messages": [{"role": "user", "content": prompt}]}
+    body = {"messages": [{"role": "user", "content": prompt}], "model": model}
     with httpx.stream("POST", f"{url}/api/generate", json=body, timeout=600) as response:
         response.raise_for_status()
         for line in response.iter_lines():
@@ -68,11 +69,17 @@ def passes(code, test):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--model", help="a model from the app's list, in place of the default")
     parser.add_argument("--humaneval", type=int, metavar="COUNT")
     args = parser.parse_args()
     status = httpx.get(f"{args.url}/api/status").json()
     if status["provider"] == "demo":
         raise SystemExit("The app is in demo mode. Connect a model first.")
+    model = args.model or status["model"]
+    if model not in status["models"]:
+        raise SystemExit(f"{model} isn't available. Choose from: {', '.join(status['models'])}")
+    # Load the model first, so that the first problem isn't slower than the rest.
+    httpx.post(f"{args.url}/api/warm", json={"model": model}, timeout=300)
     problems = [(f"{text} Python only, with no example calls.", test) for text, test in PROBLEMS]
     if args.humaneval:
         from datasets import load_dataset
@@ -81,13 +88,13 @@ def main():
                      f"{row['test']}\ncheck({row['entry_point']})") for row in rows]
     passed, speeds, waits = 0, [], []
     for number, (prompt, test) in enumerate(problems, 1):
-        code, done = ask(args.url, prompt)
+        code, done = ask(args.url, prompt, model)
         ok = bool(code) and passes(code, test)
         passed += ok
         speeds.append(done["tokens_per_second"])
         waits.append(done["first_token_seconds"])
         print(f"{number:3} {'pass' if ok else 'FAIL'}  {speeds[-1]:7.1f} tokens/s  {prompt[:60]!r}")
-    print(f"\n{status['model']}: {passed} of {len(problems)} passed, median {median(speeds):.1f} tokens/s, "
+    print(f"\n{model}: {passed} of {len(problems)} passed, median {median(speeds):.1f} tokens/s, "
           f"first token after {median(waits):.2f} s")
 
 
