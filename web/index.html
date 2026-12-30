@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fastcoder</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-view="chat">
+  <nav class="views" aria-label="Panels">
+    <button type="button" data-show="chat" aria-pressed="true">Chat</button>
+    <button type="button" data-show="code" aria-pressed="false">Code</button>
+  </nav>
+
+  <section class="chat" aria-label="Chat">
+    <header>
+      <h1>Fastcoder</h1>
+      <span id="model">Connecting</span>
+      <button type="button" id="clear" class="quiet">New chat</button>
+    </header>
+    <div id="log" role="log" tabindex="0" aria-label="Messages"></div>
+    <form id="composer">
+      <label for="prompt" class="hidden">What should the code do?</label>
+      <textarea id="prompt" rows="3" placeholder="Describe the code you want, or a change to the open files"></textarea>
+      <div class="actions">
+        <span>Enter sends, Shift+Enter adds a line</span>
+        <button id="send" type="submit">Generate</button>
+      </div>
+    </form>
+  </section>
+
+  <div id="divider" role="separator" tabindex="0" aria-label="Resize the chat panel" aria-orientation="vertical" aria-valuemin="280" aria-valuemax="720" aria-valuenow="380"></div>
+
+  <section class="code" aria-label="Code">
+    <header>
+      <div id="tabs" role="tablist" aria-label="Files"></div>
+      <div class="tools">
+        <button type="button" id="undo">Undo change</button>
+        <button type="button" id="preview" aria-pressed="false">Preview</button>
+        <button type="button" id="copy">Copy</button>
+        <button type="button" id="download">Download</button>
+      </div>
+    </header>
+    <div class="stage">
+      <p id="empty">Code appears here while the model writes it. You can edit it, and your edits go along with your next request.</p>
+      <div class="editor" id="editor" hidden>
+        <pre id="gutter" aria-hidden="true"></pre>
+        <div class="surface">
+          <pre id="paint" aria-hidden="true"></pre>
+          <textarea id="source" aria-label="Code editor" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+        </div>
+      </div>
+      <iframe id="frame" title="Preview" sandbox="allow-scripts allow-forms allow-modals" hidden></iframe>
+    </div>
+    <footer>
+      <canvas id="trace" width="240" height="28" role="img" aria-label="Writing speed during the last reply"></canvas>
+      <span id="speed" role="status">Ready</span>
+    </footer>
+  </section>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,105 @@
+"""Where tokens come from. Each provider is an async generator that yields
+{"text": ...} pieces and then one {"finish": reason, "tokens": count or None}.
+"""
+
+import asyncio
+import json
+import os
+import re
+
+import httpx
+
+from .demo_replies import demo_reply
+
+OLLAMA_URL = "http://localhost:11434/v1"
+
+
+class ModelError(Exception):
+    """A problem the user can act on. The message is shown in the chat panel."""
+
+
+class DemoProvider:
+    name = "demo"
+    model = "scripted replies"
+
+    async def stream(self, messages, files):
+        reply = demo_reply(messages[-1]["content"], files)
+        pieces = re.findall(r"\s*\S{1,6}", reply) + ["\n"]
+        for piece in pieces:
+            await asyncio.sleep(0.012)
+            yield {"text": piece}
+        yield {"finish": "stop", "tokens": len(pieces)}
+
+
+class OpenAICompatibleProvider:
+    """Ollama, vLLM, llama.cpp, LM Studio and most hosted APIs use this format."""
+
+    name = "openai-compatible"
+
+    def __init__(self, base_url, model, api_key=""):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+    async def stream(self, messages, files):
+        body = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": float(os.getenv("TEMPERATURE", "0.2")),
+            "max_tokens": int(os.getenv("MAX_TOKENS", "4096")),
+        }
+        finish, tokens = None, None
+        timeout = httpx.Timeout(300, connect=10)  # the first load can be slow
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client, client.stream(
+                "POST", f"{self.base_url}/chat/completions", json=body, headers=self.headers
+            ) as response:
+                if response.status_code != 200:
+                    detail = (await response.aread()).decode(errors="replace")[:300]
+                    raise ModelError(f"The model server answered {response.status_code}: {detail}")
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = json.loads(data)
+                    if chunk.get("error"):
+                        raise ModelError(f"The model server reported: {chunk['error']}")
+                    tokens = (chunk.get("usage") or {}).get("completion_tokens", tokens)
+                    for choice in chunk.get("choices") or []:
+                        text = (choice.get("delta") or {}).get("content")
+                        if text:
+                            yield {"text": text}
+                        finish = choice.get("finish_reason") or finish
+        except httpx.HTTPError as error:
+            raise ModelError(
+                f"Can't reach the model at {self.base_url} ({type(error).__name__}). "
+                "Check that the model server is running."
+            ) from error
+        yield {"finish": finish or "interrupted", "tokens": tokens}
+
+
+async def choose_provider():
+    """MODEL_BASE_URL and MODEL_NAME win, then a local Ollama, then the demo."""
+    base_url, model = os.getenv("MODEL_BASE_URL"), os.getenv("MODEL_NAME")
+    if os.getenv("DEMO") == "1":
+        return DemoProvider()
+    if base_url:
+        if not model:
+            raise SystemExit("Set MODEL_NAME as well as MODEL_BASE_URL.")
+        return OpenAICompatibleProvider(base_url, model, os.getenv("MODEL_API_KEY", ""))
+    try:
+        async with httpx.AsyncClient(timeout=2) as client:
+            data = (await client.get(f"{OLLAMA_URL}/models")).json()
+        names = [entry["id"] for entry in data.get("data") or []]
+    except (httpx.HTTPError, ValueError):
+        names = []
+    if model and model not in names:
+        raise SystemExit(f"MODEL_NAME={model} is not in Ollama. Run: ollama pull {model}")
+    if names:
+        coders = [name for name in names if "cod" in name or "devstral" in name]
+        return OpenAICompatibleProvider(OLLAMA_URL, model or (coders or names)[0])
+    return DemoProvider()

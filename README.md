@@ -1,0 +1,120 @@
+# Fastcoder
+
+A code generator with a chat panel on the left and a live code panel on the right.
+It works with any open model, and includes the scripts to train your own.
+
+## Start it
+
+You need Python 3.10 or newer. From this folder:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python -m uvicorn server.app:app --port 8000
+```
+
+Open http://localhost:8000. Without a model you get a demo with scripted replies.
+
+### Connect a real model
+
+Install [Ollama](https://ollama.com), then run `ollama pull qwen2.5-coder:7b` (a
+4.7 GB download; use `qwen2.5-coder:1.5b` on a small machine). Restart Fastcoder and
+it finds the model. Ollama's default context can be too short for whole files, so set
+the environment variable `OLLAMA_CONTEXT_LENGTH=16384` before you start Ollama.
+
+For any other server that speaks the OpenAI format, set these before you start:
+
+| Variable | Meaning |
+|---|---|
+| `MODEL_BASE_URL` | For example `http://localhost:8001/v1` |
+| `MODEL_NAME` | The model's name on that server. Also picks one of several Ollama models |
+| `MODEL_API_KEY` | Only if the server needs a key. It stays on the server side |
+| `MAX_TOKENS` | Longest reply, 4096 by default |
+| `MAX_CONTEXT_CHARS` | Most text sent to the model, 60000 characters by default |
+| `ALLOWED_HOSTS` | Host names the app answers to, `localhost,127.0.0.1` by default |
+| `DEMO=1` | Forces the demo |
+
+There are no user accounts. Add a login and rate limits before you put it online.
+
+## How it works
+
+```
+browser            server/app.py          server/providers.py
+chat + files  -->  builds the prompt -->  model server
+                   server/splitter.py <-- tokens
+chat panel    <--  prose
+code panel    <--  fenced code blocks
+```
+
+The splitter is what makes the two panels work. The model writes ordinary Markdown,
+and the splitter sends prose to the chat and code to the editor while tokens arrive.
+Files in the editor, with your edits, go along with each request.
+
+## Train your own model
+
+### 1. See how it works, from zero
+
+```bash
+pip install -r requirements-train.txt
+python training/from_scratch/train.py
+python training/from_scratch/fast_decode.py tiny.pt
+```
+
+This trains a GPT with about 1.8 million parameters on Python's own library. It learns
+the look of code but can't follow requests. `fast_decode.py` shows the speed technique.
+
+### 2. Fine-tune a model that already knows code
+
+```bash
+python training/prepare_data.py --count 20000
+python training/finetune_lora.py --qlora
+```
+
+`--qlora` needs an NVIDIA GPU (on Windows, use WSL). A free cloud notebook GPU is
+enough for a first trial of the 1.5B model with `--count 2000 --max-steps 200`.
+To teach it your own style, pass your examples with `--input`.
+
+### 3. Serve it, with fast decoding
+
+```bash
+pip install vllm      # Linux with an NVIDIA GPU
+vllm serve model/merged --served-model-name mycoder --port 8001 \
+  --speculative-config '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_min": 2, "prompt_lookup_max": 5}'
+
+MODEL_BASE_URL=http://localhost:8001/v1 MODEL_NAME=mycoder python -m uvicorn server.app:app --port 8000
+```
+
+To use Ollama instead, convert `model/merged` to GGUF with llama.cpp's
+`convert_hf_to_gguf.py`, then `ollama create`.
+
+### 4. Measure it
+
+With the app running:
+
+```bash
+python training/evaluate.py
+python training/evaluate.py --humaneval 164
+```
+
+Run it on the base model first and on yours second. Keep the change only if the pass
+rate holds. The script runs model-written code without a sandbox, so use a container.
+
+## Datasets
+
+| Dataset | Use | Notes |
+|---|---|---|
+| `HuggingFaceCode/stack-v3-train` | Pretraining | About 16 TB of GitHub code. Each file keeps its original licence |
+| `bigcode/the-stack-v2-dedup` | Pretraining | File IDs only; the code is downloaded separately |
+| `nvidia/OpenCodeInstruct` | Fine-tuning | 5 million question and answer pairs with test scores, CC BY 4.0 |
+| `openai/openai_humaneval` | Testing only | Never train on it, or the score means nothing |
+
+Check the model's licence too. Most Qwen2.5-Coder sizes are Apache 2.0, but the 3B
+size has a research licence.
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest
+```
