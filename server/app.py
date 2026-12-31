@@ -17,6 +17,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
 
 from .design import BASE_CSS, BASE_NAME, has_page, plan, repair
+from .edits import ReplyFiles
+from .projects import router as projects_router
 from .providers import DemoProvider, ModelError, choose_provider
 from .review import find_missing
 from .splitter import StreamSplitter
@@ -32,10 +34,32 @@ and the file name, like this:
 print("hello")
 ```
 
-Write complete, runnable files. When you change an existing file, write the whole \
-file again under the same name, and leave the lines that don't need to change \
-exactly as they are. Don't repeat files that you don't change. Never write a second \
-version of a file under a new name."""
+Write complete, runnable files. Don't repeat files that you don't change. Never write a \
+second version of a file under a new name."""
+
+EDIT_PROMPT = """
+
+The project already has files. To change one, don't write it again. Send an edit block with \
+only the lines that change:
+
+```edit app.py
+<<<<<<< FIND
+print("hello")
+=======
+print("hello, world")
+>>>>>>> REPLACE
+```
+
+Rules for edit blocks:
+- Copy the FIND lines exactly from the current file, with enough lines to find one place only.
+- REPLACE holds the new lines. To add lines, repeat the FIND line there and add the new ones.
+- Put several FIND and REPLACE pairs in one block to change several places.
+- Change every file that the request needs. A new button in the HTML also needs its code.
+Write a file as a whole only if it is new, or if most of it changes."""
+
+# Small models follow what they read last.
+EDIT_REMINDER = """Don't write these files again. Answer with one ```edit block for each file that \
+changes, with <<<<<<< FIND, =======, and >>>>>>> REPLACE. Close each block with ``` before the next."""
 
 
 class Message(BaseModel):
@@ -81,7 +105,7 @@ def build_messages(request, design=""):
     if files:
         blocks = "\n\n".join(f"````text {f.name}\n{f.content}\n````" for f in files)
         names = ", ".join(f.name for f in files)
-        content = f"Current files ({names}):\n\n{blocks}\n\nRequest: {content}"
+        content = f"Current files ({names}):\n\n{blocks}\n\nRequest: {content}\n\n{EDIT_REMINDER}"
     room = MAX_CONTEXT_CHARS - len(content)
     if room < 0:
         raise ModelError(
@@ -95,7 +119,7 @@ def build_messages(request, design=""):
         if room < 0:
             break
         kept.insert(0, message)
-    return [{"role": "system", "content": SYSTEM_PROMPT + design}, *kept, {"role": "user", "content": content}]
+    return [{"role": "system", "content": SYSTEM_PROMPT + (EDIT_PROMPT if files else "") + design}, *kept, {"role": "user", "content": content}]
 
 
 async def generate_events(provider, request):
@@ -103,8 +127,7 @@ async def generate_events(provider, request):
     started = time.perf_counter()
     first = None
     pieces = 0
-    written, name = {}, None  # the finished text of each file, for the repairs
-    longest = {}              # the longest text that this reply gave each file
+    reply = ReplyFiles({file.name: file.content for file in request.files})
     design, add_base, thinking = "", False, False
     end = {"finish": "interrupted", "tokens": None}
     try:
@@ -128,40 +151,27 @@ async def generate_events(provider, request):
                 thinking = True
                 continue
             for event in splitter.feed(item["text"]):
-                if event["type"] == "file_start":
-                    name = event["name"]
-                    longest[name] = max(longest.get(name, ""), written.get(name, ""), key=len)
-                    written[name] = ""
-                elif event["type"] == "code":
-                    written[name] += event["text"]
                 yield event
+                for extra in reply.watch(event):
+                    yield extra
     except ModelError as error:
         for event in splitter.finish():
             yield event
+            for extra in reply.watch(event):
+                yield extra
         yield {"type": "error", "message": str(error)}
         return
-    cut_off = None
     for event in splitter.finish():
-        if event["type"] == "code":
-            written[name] += event["text"]
-        elif event.get("incomplete"):
-            cut_off = name
         yield event
-    # Models sometimes write a file and then show a few of its lines again as an
-    # example. Keep the whole file, not the example.
-    for file_name, text in longest.items():
-        if len(written[file_name]) < 0.45 * len(text):
-            written[file_name] = text
-            cut_off = None if cut_off == file_name else cut_off
-            yield {"type": "file_fix", "name": file_name, "content": text, "notes": ["kept the whole file, not a later excerpt"]}
+        for extra in reply.watch(event):
+            yield extra
     now = time.perf_counter()
     tokens = end["tokens"] or pieces
     if design:
-        written.pop(cut_off, None)
         old = {file["name"]: file["content"] for file in files}
         if add_base:
             old[BASE_NAME] = BASE_CSS
-        for fixed_name, content, notes in repair(written, old, request.polish or not has_page(files)):
+        for fixed_name, content, notes in repair(reply.written, old, request.polish or not has_page(files)):
             yield {"type": "file_fix", "name": fixed_name, "content": content, "notes": notes}
     yield {
         "type": "done",
@@ -212,9 +222,9 @@ async def review(body: ReviewRequest, request: Request):
     provider = request.app.state.provider
     try:
         search = find_missing(provider, body.model, body.request, body.inventory)
-        return {"missing": await asyncio.wait_for(search, REVIEW_SECONDS)}
+        return {"missing": await asyncio.wait_for(search, REVIEW_SECONDS), "finished": True}
     except asyncio.TimeoutError:
-        return {"missing": []}  # the page works, so don't keep the user waiting
+        return {"missing": [], "finished": False}
     except ModelError as error:
         raise HTTPException(502, str(error)) from error
 
@@ -241,4 +251,5 @@ async def generate(body: GenerateRequest, request: Request):
     )
 
 
+app.include_router(projects_router)
 app.mount("/", StaticFiles(directory=Path(__file__).parent.parent / "web", html=True))

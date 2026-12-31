@@ -75,6 +75,10 @@ async function runLane(lane, prompt, files, signal) {
     } else if (event.type === "code") {
       lane.files.at(-1).content += event.text;
       drawCode(lane);
+    } else if (event.type === "file_edit") {
+      if (event.content === null) lane.files = lane.files.filter(({ name }) => name !== event.name);
+      else lane.files.find(({ name }) => name === event.name).content = event.content;
+      drawCode(lane);
     } else if (event.type === "file_fix") {
       lane.files.find(({ name }) => name === event.name).content = event.content;
       drawCode(lane);

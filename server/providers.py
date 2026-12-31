@@ -28,7 +28,7 @@ class DemoProvider:
     async def warm(self, model):
         pass
 
-    async def stream(self, messages, files, model=None):
+    async def stream(self, messages, files, model=None, think=True):
         reply = demo_reply(messages[-1]["content"], files)
         pieces = re.findall(r"\s*\S{1,6}", reply) + ["\n"]
         for piece in pieces:
@@ -74,7 +74,7 @@ class OpenAICompatibleProvider:
         if response.status_code != 200:
             raise ModelError(f"The model server answered {response.status_code}: {response.text[:300]}")
 
-    async def stream(self, messages, files, model=None):
+    async def stream(self, messages, files, model=None, think=True):
         body = {
             "model": model or self.model,
             "messages": messages,
@@ -83,6 +83,8 @@ class OpenAICompatibleProvider:
             "temperature": float(os.getenv("TEMPERATURE", "0.2")),
             "max_tokens": int(os.getenv("MAX_TOKENS", "16384")),
         }
+        if not think:
+            body["reasoning_effort"] = "none"
         finish, tokens = None, None
         timeout = httpx.Timeout(300, connect=10)  # the first load can be slow
         try:
@@ -118,6 +120,20 @@ class OpenAICompatibleProvider:
         yield {"finish": finish or "interrupted", "tokens": tokens}
 
 
+# Best first, from tests of this app on real shops.
+PREFERRED = ("qwen3-coder", "qwen3.5", "devstral", "qwen3", "gpt-oss", "qwen2.5-coder")
+
+
+def best_of(names):
+    """The default model. Cloud models can cost money, so they are never the default."""
+    local = [name for name in names if not name.endswith("cloud")] or names
+    for start in PREFERRED:
+        for name in local:
+            if name.startswith(start):
+                return name
+    return local[0]
+
+
 async def choose_provider():
     """MODEL_BASE_URL and MODEL_NAME win, then a local Ollama, then the demo."""
     base_url, model = os.getenv("MODEL_BASE_URL"), os.getenv("MODEL_NAME")
@@ -136,6 +152,5 @@ async def choose_provider():
     if model and model not in names:
         raise SystemExit(f"MODEL_NAME={model} is not in Ollama. Run: ollama pull {model}")
     if names:
-        coders = [name for name in names if "cod" in name or "devstral" in name]
-        return OpenAICompatibleProvider(OLLAMA_URL, model or (coders or names)[0])
+        return OpenAICompatibleProvider(OLLAMA_URL, model or best_of(names))
     return DemoProvider()

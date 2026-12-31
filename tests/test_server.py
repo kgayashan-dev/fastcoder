@@ -13,6 +13,8 @@ from server import providers
 from server.app import GenerateRequest, app, build_messages, generate_events
 from server.design import BASE_CSS, EXAMPLE, plan
 from server.design.repair import contrast, repair, theme_of
+from server import projects
+from server.edits import apply_edits
 from server.providers import ModelError, OpenAICompatibleProvider
 from server.splitter import StreamSplitter, parse_info
 
@@ -306,7 +308,7 @@ def test_review_lists_what_is_missing(monkeypatch):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": []})
         sent.append(json.loads(req.content))
-        text = "- MISSING: a search box.\nMISSING: a sort menu\nMISSING: a sort menu\nThat is all."
+        text = "- a search box => MISSING\n2. **a sort menu** -> MISSING\n- a sort menu => MISSING\n- cart => button: Cart\nThat is all."
         return httpx.Response(200, text="data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n")
 
     monkeypatch.setattr(
@@ -316,5 +318,97 @@ def test_review_lists_what_is_missing(monkeypatch):
     monkeypatch.setenv("MODEL_NAME", "m")
     with TestClient(app) as client:
         reply = client.post("/api/review", json={"request": "Add search", "inventory": ["button: Cart"], "model": "z"})
-    assert reply.json() == {"missing": ["a search box", "a sort menu"]}
+    assert reply.json() == {"missing": ["a search box", "a sort menu"], "finished": True}
     assert sent[0]["model"] == "z" and "- button: Cart" in sent[0]["messages"][1]["content"]
+
+
+def pair(find, replace):
+    return f"<<<<<<< FIND\n{find}\n=======\n{replace}{chr(10) if replace else ''}>>>>>>> REPLACE\n"
+
+
+CODE = "function a() {\n    let x = 1;\n    return x;\n}\n\nfunction b() {\n    return 2;\n}\n"
+
+
+def test_edits_exact_loose_and_several():
+    text, done, failed = apply_edits(CODE, pair("    let x = 1;", "    let x = 5;") + pair("return 2;", "return 3;"))
+    assert (done, failed) == (2, []) and "let x = 5;" in text and "return 3;" in text
+    # Wrong indentation is taken from the file.
+    text, done, _ = apply_edits(CODE, pair("  let x = 1; \n  return x;", "  let x = 1;\n  if (x) {\n    x += 1;\n  }\n  return x;"))
+    assert done == 1 and "    let x = 1;\n    if (x) {\n      x += 1;\n    }\n    return x;\n}" in text
+    text, done, _ = apply_edits(CODE, pair("    let x = 1;", ""))
+    assert done == 1 and text.startswith("function a() {\n    return x;")
+
+
+def test_edits_that_do_not_fit_say_why():
+    text, done, failed = apply_edits("a\nb\na\nc\n", pair("a", "z") + pair("nope", "z") + pair("c", "d"))
+    assert text == "a\nb\na\nd\n" and done == 1
+    assert "2 times" in failed[0] and "`nope`" in failed[1]
+    assert apply_edits("a\n", "just text")[1:] == (0, ["the edit block has no complete FIND and REPLACE pair"])
+
+
+def events_for(reply, files, monkeypatch):
+    body = "data: " + json.dumps({"choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]}) + "\n\n"
+    monkeypatch.setattr(providers.httpx, "AsyncClient",
+                        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(lambda r: httpx.Response(200, text=body)), **kw))
+
+    async def go():
+        provider = OpenAICompatibleProvider("http://model/v1", "m")
+        return [e async for e in generate_events(provider, request(files=files))]
+
+    return asyncio.run(go())
+
+
+def test_edit_blocks_in_a_reply(monkeypatch):
+    reply = (f"```edit a.js\n{pair('return 2;', 'return 3;')}```\n```javascript a.js\n{pair('let x = 1;', 'let x = 4;')}```\n"
+             f"```edit gone.js\n{pair('q', 'r')}```\n")
+    edits = [e for e in events_for(reply, [{"name": "a.js", "content": CODE}], monkeypatch) if e["type"] == "file_edit"]
+    assert [e["applied"] for e in edits] == [1, 1, 0]
+    assert "return 3;" in edits[1]["content"] and "let x = 4;" in edits[1]["content"]
+    assert edits[2]["content"] is None and "no such file" in edits[2]["failed"][0]
+
+
+def test_part_of_a_file_does_not_replace_it(monkeypatch):
+    long = CODE * 12
+    edit = [e for e in events_for("```js a.js\nlet x = 2;\n```\n", [{"name": "a.js", "content": long}], monkeypatch) if e["type"] == "file_edit"]
+    assert edit[0]["content"] == long and "only a part" in edit[0]["failed"][0]
+
+
+def test_projects_are_folders(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEMO", "1")
+    monkeypatch.setattr(projects, "ROOT", tmp_path / "all")
+    with TestClient(app) as client:
+        assert client.get("/api/projects").json()["projects"] == []
+        assert client.post("/api/projects", json={"name": "Nilam Batik"}).json() == {"name": "Nilam Batik"}
+        assert client.post("/api/projects", json={"name": "Nilam Batik"}).json() == {"name": "Nilam Batik 2"}
+        url = "/api/projects/Nilam Batik"
+        files = [{"name": "index.html", "content": "<p>é</p>\r\n"}, {"name": "src/a.js", "content": "1"}]
+        assert client.put(url, json={"files": files, "chat": [{"role": "user", "text": "hi"}]}).status_code == 200
+        folder = tmp_path / "all" / "Nilam Batik"
+        (folder / "logo.png").write_bytes(b"\x89PNG\xff")
+        (folder / "node_modules").mkdir()
+        (folder / "node_modules" / "x.js").write_text("no")
+        data = client.get(url).json()
+        assert data["files"] == files and data["left_out"] == ["logo.png"] and data["chat"][0]["text"] == "hi"
+        client.put(url, json={"deleted": ["src/a.js"]})
+        assert not (folder / "src/a.js").exists()
+        for bad in ("../x", "/../../x", ".git/config", "", "a/../../b", ".fastcoder/chat.json"):
+            assert client.put(url, json={"files": [{"name": bad, "content": "x"}]}).status_code == 400, bad
+        (tmp_path / "outside").mkdir()
+        (folder / "link").symlink_to(tmp_path / "outside")
+        assert client.put(url, json={"files": [{"name": "link/x", "content": "x"}]}).status_code == 400
+        assert client.post("/api/projects", json={"name": "../evil"}).status_code == 400
+        assert client.get("/api/projects/..%2Fall").status_code in (400, 404)
+
+
+def test_default_model_is_local_and_good():
+    names = ["qwen2.5-coder:7b", "gemma3:4b", "glm-5.3-flash:cloud", "qwen3.5:9b", "qwen3:8b"]
+    assert providers.best_of(names) == "qwen3.5:9b"
+    assert providers.best_of(["gemma3:4b"]) == "gemma3:4b"
+    assert providers.best_of(["x:cloud"]) == "x:cloud"
+
+
+def test_unclosed_block_before_the_next_file():
+    _, files, _ = run(["```html index.html\n<p>\n```javascript app.js\nlet x;\n```\n"])
+    assert files == {"index.html": "<p>\n", "app.js": "let x;\n"}
+    _, files, _ = run(["```markdown a.md\ntext\n```python b.py\nx\n```\n"])
+    assert "b.py" not in files

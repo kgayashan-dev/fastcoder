@@ -18,12 +18,26 @@ Open http://localhost:8000. Without a model you get a demo with scripted replies
 
 ### Connect a real model
 
-Install [Ollama](https://ollama.com), then run `ollama pull qwen2.5-coder:7b` (a
-4.7 GB download; use `qwen2.5-coder:1.5b` on a small machine). Restart Fastcoder and
+Install [Ollama](https://ollama.com), then run `ollama pull qwen3.5:9b` (a 6.6 GB
+download that suits a computer with 16 GB of memory). Restart Fastcoder and
 it finds the model. Ollama's default context can be too short for whole files, so set
 the environment variable `OLLAMA_CONTEXT_LENGTH=16384` before you start Ollama.
 
-Pull a second model to choose between them at the top of the chat panel.
+Pull a second model to choose between them at the top of the chat panel. Cloud models are
+listed too, but they are never the default, because they can cost money.
+
+### Projects are folders
+
+Each project is a folder in `~/FastcoderProjects`. Set `PROJECTS_DIR` to use another place.
+Files are saved there as they change, so every browser shows the same work, and you can
+open the folder in VS Code at the same time. Fastcoder takes in outside changes when its
+window gets the focus, and before each request. The chat is in `.fastcoder/chat.json`.
+
+### Small changes stay small
+
+For an existing file the model sends only the lines to find and their replacement
+(`server/edits.py`). That is faster than writing the file again, and can't break the rest
+of it. If a change doesn't fit, the model is told why and tries again.
 
 ### Better-looking pages
 
@@ -44,7 +58,7 @@ After it writes a web page, Fastcoder opens it in a hidden sandbox at phone widt
 like a visitor: it searches, sorts, adds products to the cart and presses the buttons. It
 collects errors, controls that do nothing, and wrong items in the cart.
 It sends the errors back to the model for up to three repairs. It undoes a repair that
-makes no progress, empties the page, or replaces a file with only a part of it. When the
+makes no progress or empties the page. When the
 page runs, it also asks the model to compare your request with a list of what is really
 on the page (`server/review.py`), to catch features that were left out. The code is in `web/check.js`.
 
@@ -63,6 +77,7 @@ For any other server that speaks the OpenAI format, set these before you start:
 | `MODEL_BASE_URL` | For example `http://localhost:8001/v1` |
 | `MODEL_NAME` | The model's name on that server. Also picks one of several Ollama models |
 | `MODEL_API_KEY` | Only if the server needs a key. It stays on the server side |
+| `PROJECTS_DIR` | Where projects are kept, `~/FastcoderProjects` by default |
 | `MAX_TOKENS` | Longest reply, 16384 by default |
 | `MAX_CONTEXT_CHARS` | Most text sent to the model, 60000 characters by default |
 | `ALLOWED_HOSTS` | Host names the app answers to, `localhost,127.0.0.1` by default |

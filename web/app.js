@@ -1,11 +1,13 @@
-import { checkPage, shrunkFiles } from "./check.js";
+import { checkPage } from "./check.js";
 import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
 import { buildPage, mainPage } from "./page.js";
+import { createProject, listProjects, projectName, readProject, saveChanges } from "./projects.js";
 import { streamReply } from "./stream.js";
 
 const $ = (id) => document.getElementById(id);
-const STORE = "fastcoder-session";
+const OLD_STORE = "fastcoder-session"; // work from before projects were folders
+const PROJECT_STORE = "fastcoder-project";
 const MODEL_STORE = "fastcoder-model";
 const IMPROVE = "Improve this page. Rewrite index.html only: make the headline shorter and more specific, " +
   "replace general phrases with concrete details, and use hero, split, photo and dark so that no two sections " +
@@ -18,7 +20,10 @@ const STARTERS = [
 ];
 
 // messages: {role, text, files, error}. files: name -> {content, history: [earlier versions]}
-let state = { messages: [], files: {}, active: null };
+const emptyState = () => ({ project: null, messages: [], files: {}, active: null });
+let state = emptyState();
+let onDisk = {};         // name -> text, as last read or saved
+let chatOnDisk = "[]";
 let running = null;      // AbortController while a reply is streaming
 let writing = null;      // name of the file being written now
 let previewing = false;
@@ -26,17 +31,117 @@ let demo = false;
 let models = [];
 let paintQueued = false;
 
-// ---------- Session ----------
+// ---------- Project ----------
 
+let saving = Promise.resolve();
+let saveTimer = null;
+
+// Save what changed to the project folder. Saves run one after the other.
 function save() {
-  try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* storage is full or blocked */ }
+  clearTimeout(saveTimer);
+  saving = saving.then(async () => {
+    const { project } = state;
+    if (!project) return;
+    const texts = fileTexts();
+    const files = Object.entries(texts).filter(([name, text]) => onDisk[name] !== text).map(([name, content]) => ({ name, content }));
+    const deleted = Object.keys(onDisk).filter((name) => !(name in texts));
+    const chat = JSON.stringify(state.messages);
+    if (!files.length && !deleted.length && chat === chatOnDisk) return;
+    try {
+      await saveChanges(project, { files, deleted, chat: JSON.parse(chat) });
+      onDisk = texts;
+      chatOnDisk = chat;
+    } catch (error) {
+      $("speed").textContent = `Not saved to the folder: ${error.message}`;
+    }
+  });
+  return saving;
 }
 
-function load() {
+function saveSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(save, 600);
+}
+
+function remember(project) {
   try {
-    const saved = JSON.parse(localStorage.getItem(STORE));
-    if (Array.isArray(saved?.messages) && saved.files) state = saved;
-  } catch { /* start fresh */ }
+    if (project) localStorage.setItem(PROJECT_STORE, project);
+    else localStorage.removeItem(PROJECT_STORE);
+  } catch { /* not remembered */ }
+}
+
+async function openProject(name) {
+  await save();
+  const project = await readProject(name);
+  const files = Object.fromEntries(project.files.map(({ name: file, content }) => [file, { content, history: [] }]));
+  state = { project: name, messages: project.chat, files, active: mainPage(fileNames(files)) ?? Object.keys(files)[0] ?? null };
+  onDisk = fileTexts();
+  chatOnDisk = JSON.stringify(state.messages);
+  remember(name);
+  setPreview(false);
+  $("speed").textContent = project.left_out.length ? `Left out ${project.left_out.length} large or binary files` : `Saved in ${project.path}`;
+  await drawProjects();
+  drawChat();
+  drawCode();
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+const fileNames = (files) => Object.fromEntries(Object.keys(files).map((name) => [name, ""]));
+
+// Take in changes that another editor or browser made to the folder.
+async function refresh() {
+  if (!state.project || running) return;
+  await save();
+  const project = await readProject(state.project).catch(() => null);
+  if (!project || project.name !== state.project || running) return;
+  const texts = Object.fromEntries(project.files.map(({ name, content }) => [name, content]));
+  let changed = false;
+  for (const [name, text] of Object.entries(texts)) {
+    if (state.files[name]?.content !== text) { replaceFile(name, text); changed = true; }
+  }
+  for (const name of Object.keys(onDisk)) {
+    if (!(name in texts) && !project.left_out.includes(name)) { delete state.files[name]; changed = true; }
+  }
+  onDisk = texts;
+  const chat = JSON.stringify(project.chat);
+  if (chat !== chatOnDisk) {
+    state.messages = project.chat;
+    chatOnDisk = chat;
+    drawChat();
+  }
+  if (!changed) return;
+  if (!state.files[state.active]) state.active = Object.keys(state.files)[0] ?? null;
+  if (previewing) setPreview(Boolean(state.files[state.active]));
+  drawCode();
+}
+
+async function startProject(request) {
+  state.project = (await createProject(projectName(request))).name;
+  onDisk = {};
+  chatOnDisk = "[]";
+  remember(state.project);
+  await drawProjects();
+}
+
+async function drawProjects() {
+  const select = $("project");
+  let projects = [];
+  try { ({ projects } = await listProjects()); } catch { /* the server is away */ }
+  const options = projects.map((name) => new Option(name));
+  if (!state.project) options.unshift(new Option("New project", ""));
+  select.replaceChildren(...options);
+  select.value = state.project ?? "";
+}
+
+// Work from earlier versions is only in this browser. Move it to a folder, once.
+async function moveOldWork() {
+  let old;
+  try { old = JSON.parse(localStorage.getItem(OLD_STORE)); } catch { return; }
+  if (!old?.files || !Object.keys(old.files).length) return;
+  Object.assign(state, { messages: old.messages ?? [], files: old.files, active: old.active });
+  await startProject(old.messages?.find((message) => message.role === "user")?.text ?? "Earlier work");
+  await save();
+  if (Object.keys(onDisk).length) localStorage.removeItem(OLD_STORE);
 }
 
 // ---------- Chat panel ----------
@@ -57,7 +162,9 @@ function drawMessage(message) {
     const link = document.createElement("button");
     link.type = "button";
     link.className = "filelink";
-    link.textContent = name === writing && message === state.messages.at(-1) ? `Writing ${name}` : `Open ${name}`;
+    const places = message.changes?.[name];
+    const what = places ? `Open ${name}, ${places} ${places === 1 ? "place" : "places"} changed` : `Open ${name}`;
+    link.textContent = name === writing && message === state.messages.at(-1) ? `Writing ${name}` : what;
     link.onclick = () => openFile(name);
     node.append(link);
   }
@@ -232,7 +339,7 @@ function setRunning(controller) {
   running = controller;
   $("send").textContent = running ? "Stop" : "Generate";
   $("send").classList.toggle("stop", Boolean(running));
-  $("clear").disabled = $("compare").disabled = Boolean(running);
+  $("clear").disabled = $("compare").disabled = $("project").disabled = Boolean(running);
   $("model").disabled = Boolean(running) || models.length < 2;
 }
 
@@ -246,7 +353,9 @@ function handle(event, reply) {
       reply.text += event.text;
       break;
     case "file_start":
-      replaceFile(event.name, "");
+      // One reply is one step for Undo, even if it changes the file several times.
+      if (reply.files.includes(event.name) && state.files[event.name]) state.files[event.name].content = "";
+      else replaceFile(event.name, "");
       if (!reply.files.includes(event.name)) reply.files.push(event.name);
       writing = state.active = event.name;
       setPreview(false);
@@ -259,6 +368,18 @@ function handle(event, reply) {
       break;
     case "file_end":
       writing = null;
+      drawCode();
+      break;
+    case "file_edit":
+      if (event.content === null) {
+        delete state.files[event.name];
+        reply.files = reply.files.filter((name) => name !== event.name);
+        state.active = reply.files.at(-1) ?? Object.keys(state.files)[0] ?? null;
+      } else {
+        state.files[event.name].content = event.content;
+        reply.changes = { ...reply.changes, [event.name]: (reply.changes?.[event.name] ?? 0) + event.applied };
+      }
+      reply.failed = [...(reply.failed ?? []), ...event.failed];
       drawCode();
       break;
     case "file_fix":
@@ -286,6 +407,14 @@ function handle(event, reply) {
 // Ask the model once. Returns "done", "partial", "stopped" or "failed".
 async function askModel(text, { polish = false, label } = {}) {
   let outcome = "failed";
+  if (!state.project) {
+    try {
+      await startProject(text);
+    } catch (error) {
+      $("speed").textContent = `Couldn't make a project folder: ${error.message}`;
+      return outcome;
+    }
+  }
   // Errors are only for the person. The code itself is sent below, as the current files.
   const history = state.messages
     .filter((message) => !message.error && (message.text || message.files?.length))
@@ -354,7 +483,8 @@ async function testPage() {
 }
 
 function note(text) {
-  state.messages.findLast((message) => message.role === "assistant" && !message.error).check = text;
+  if (!text) return;
+  lastReply().check = text;
   drawChat();
   save();
 }
@@ -372,6 +502,7 @@ async function findMissing(request, inventory) {
   const controller = new AbortController();
   setRunning(controller);
   $("speed").textContent = "Checking that nothing is missing";
+  const unsure = { missing: [], sure: false }; // the page works, so a failed review only means less is known
   try {
     const response = await fetch("/api/review", {
       method: "POST",
@@ -379,10 +510,11 @@ async function findMissing(request, inventory) {
       body: JSON.stringify({ request, inventory, model: $("model").value }),
       signal: controller.signal,
     });
-    if (!response.ok) return [];
-    return (await response.json()).missing.map((thing) => `Missing from the page: ${thing}`);
+    if (!response.ok) return unsure;
+    const { missing, finished } = await response.json();
+    return { missing: missing.map((thing) => `Missing from the page: ${thing}`), sure: finished };
   } catch {
-    return []; // the page works, so a failed review doesn't matter
+    return unsure;
   } finally {
     setRunning(null);
     $("speed").textContent = controller.signal.aborted ? "Stopped" : "Checked the page";
@@ -390,21 +522,27 @@ async function findMissing(request, inventory) {
   }
 }
 
-// Put back files that came back as fragments, test the page, then look for missing parts.
-async function inspect(before, request) {
-  const fragments = shrunkFiles(before, fileTexts());
-  for (const name of fragments) {
-    state.files[name].content = before[name];
-    state.files[name].history.pop();
-  }
+const lastReply = () => state.messages.findLast((message) => message.role === "assistant" && !message.error);
+
+// Look at the last reply: which edits didn't fit, what fails on the page, what is missing.
+async function inspect(request) {
+  const failed = lastReply().failed ?? [];
+  if (!mainPage(state.files)) return { problems: [], failed, works: true, sure: true, page: false };
   const tested = await testPage();
   if (!tested) return null;
   const works = !tested.problems.length;
-  const problems = works && !fragments.length && request ? await findMissing(request, tested.inventory) : tested.problems;
-  return { problems, fragments, works };
+  if (!works || failed.length || !request) return { problems: tested.problems, failed, works, sure: true, page: true };
+  const { missing, sure } = await findMissing(request, tested.inventory);
+  return { problems: missing, failed, works, sure, page: true };
 }
 
 const isEmptyPage = (problems) => problems.some((problem) => problem.includes("is empty after"));
+
+function verdict(result, again) {
+  if (!result.page) return again ? "All changes are made now." : "";
+  const start = again ? "Tested again: it works" : "Tested the page: it works";
+  return result.sure ? `${start} and nothing is missing.` : `${start}. The check for missing parts didn't finish, so compare it with your request yourself.`;
+}
 
 // Write, test, and let the model repair what the test finds. One crash hides the
 // next, so a repair counts as progress when an old problem is gone, even if a new
@@ -412,31 +550,28 @@ const isEmptyPage = (problems) => problems.some((problem) => problem.includes("i
 async function generate(text, polish = false) {
   text = text.trim();
   if (!text || running) return;
-  const start = fileTexts();
-  const isChange = Boolean(mainPage(state.files)) && !text.endsWith("?");
+  await refresh();
+  const isChange = Object.keys(state.files).length > 0 && !text.endsWith("?");
   if (await askModel(text, { polish }) !== "done" || demo) return;
-  if (isChange && !state.messages.at(-1).files?.length) {
-    const retry = `You didn't write any code. Do this request now, and write the complete files that change:\n${text}`;
+  if (isChange && !lastReply().files?.length && !lastReply().failed?.length) {
+    const retry = `You didn't write any code. Do this request now, with edit blocks for the files that change:\n${text}`;
     if (await askModel(retry, { polish, label: "Automatic retry, because the reply had no code" }) !== "done") return;
   }
-  if (!state.messages.at(-1).files?.length || !mainPage(state.files)) return;
+  if (!lastReply().files?.length && !lastReply().failed?.length) return;
   const goal = polish ? "" : text;
-  let result = await inspect(start, goal);
+  let result = await inspect(goal);
   if (!result) return;
-  let { problems, fragments } = result;
+  let { problems, failed } = result;
   let working = result.works ? structuredClone(state.files) : null; // the last version without errors
-  if (!problems.length && !fragments.length) { note("Tested the page: it works and nothing is missing."); return; }
-  for (let round = 1; round <= FIX_ROUNDS && (problems.length || fragments.length); round += 1) {
-    const whole = fragments.map((name) => `Your last reply had only a part of ${name}, so I didn't use it. Write all of ${name}, from the first line to the last, with the change in it`);
-    const todo = [...whole, ...problems];
-    note(`Tested the page and found:\n${list(fragments.map((name) => `only a part of ${name} was written, so the earlier file is back`).concat(problems))}`);
+  if (!problems.length && !failed.length) { note(verdict(result, false)); return; }
+  for (let round = 1; round <= FIX_ROUNDS && (problems.length || failed.length); round += 1) {
+    const todo = [...failed, ...problems];
+    note(`Checked the result and found:\n${list(todo)}`);
     const saved = structuredClone(state.files);
-    const before = fileTexts();
     const outcome = await askModel(
-      `I tested the page after this request: "${text}"\n\nI found these problems:\n${list(todo)}\n\nFix them all, so that the ` +
-      "request is fully done. The ids in the HTML and in the JavaScript must match: add the missing elements to index.html " +
-      "if a feature needs them. Keep every feature and the design. For each file you change, write the complete file, not " +
-      "only the changed lines, under the same name. Don't write any other code blocks.",
+      `I checked the result of this request: "${text}"\n\nI found these problems:\n${list(todo)}\n\nFix them all, so that ` +
+      "the request is fully done. Use edit blocks, and copy the FIND lines from the current files above, because they may " +
+      "have changed. The ids in the HTML and in the JavaScript must match. Keep every other feature and the design.",
       { label: `Automatic fix, try ${round} of ${FIX_ROUNDS}` },
     );
     if (outcome !== "done") {
@@ -444,26 +579,25 @@ async function generate(text, polish = false) {
       note("The fix didn't finish, so the version before it is back.");
       return;
     }
-    result = await inspect(before, goal);
+    result = await inspect(goal);
     if (!result) return;
-    fragments = result.fragments;
+    failed = result.failed;
     const left = result.problems;
     const progress = result.works || problems.some((problem) => !left.includes(problem));
-    if (fragments.length || !progress || (isEmptyPage(left) && !isEmptyPage(problems))) {
+    if (!progress || (isEmptyPage(left) && !isEmptyPage(problems))) {
       restore(saved);
       note("This fix didn't help, so the version before it is back.");
     } else {
       problems = left;
       if (result.works) working = structuredClone(state.files);
-      if (!left.length) note("Tested again: it works and nothing is missing.");
+      if (!left.length && !failed.length) note(verdict(result, true));
     }
   }
-  if (problems.length || fragments.length) {
+  if (problems.length || failed.length) {
     const wasWorking = working && JSON.stringify(working) !== JSON.stringify(state.files) && !result.works;
     if (wasWorking) restore(working);
-    const open = problems.length ? `I couldn't fix everything:\n${list(problems)}` : "The model kept writing only part of a file, so that change isn't in the page.";
     const kept = wasWorking ? "\n\nThe last version that runs without errors is back." : "";
-    state.messages.push({ role: "assistant", text: `${open}${kept}\n\nAsk again with a smaller request, or choose a larger model at the top.`, error: true });
+    state.messages.push({ role: "assistant", text: `I couldn't fix everything:\n${list([...failed, ...problems])}${kept}\n\nAsk again with a smaller request, or choose a stronger model at the top.`, error: true });
     drawChat();
     save();
   }
@@ -515,7 +649,7 @@ $("source").addEventListener("scroll", syncScroll);
 $("source").addEventListener("input", () => {
   state.files[state.active].content = $("source").value;
   paint();
-  save();
+  saveSoon();
 });
 $("undo").onclick = () => {
   const file = state.files[state.active];
@@ -547,7 +681,7 @@ $("download-all").onclick = async () => {
       body: JSON.stringify({ files: currentFiles() }),
     });
     if (!response.ok) throw new Error();
-    saveAs(await response.blob(), "fastcoder-files.zip");
+    saveAs(await response.blob(), `${state.project ?? "fastcoder-files"}.zip`);
   } catch {
     $("speed").textContent = "Download failed. Check that the Fastcoder server is running.";
   }
@@ -555,19 +689,30 @@ $("download-all").onclick = async () => {
 $("model").onchange = () => {
   try { localStorage.setItem(MODEL_STORE, $("model").value); } catch { /* not remembered */ }
 };
-$("clear").onclick = () => {
-  if (state.messages.length && !confirm("Start a new chat? This removes the messages and files here.")) return;
-  state = { messages: [], files: {}, active: null };
+$("clear").onclick = async () => {
+  await save();
+  state = emptyState();
+  onDisk = {};
+  chatOnDisk = "[]";
+  remember(null);
   setPreview(false);
   $("speed").textContent = "Ready";
+  await drawProjects();
   drawChat();
   drawCode();
-  save();
+  $("prompt").focus();
 };
-
-load();
-drawChat();
-drawCode();
+$("project").onchange = async () => {
+  if (!$("project").value) return;
+  try {
+    await openProject($("project").value);
+  } catch (error) {
+    $("speed").textContent = error.message;
+    await drawProjects();
+  }
+};
+addEventListener("focus", refresh);
+addEventListener("pagehide", save);
 
 async function loadModels() {
   const select = $("model");
@@ -600,3 +745,17 @@ $("compare").onclick = async () => {
   openCompare({ models, demo, chosen: $("model").value, prompt: $("prompt").value.trim() || last || STARTERS[1] });
 };
 await loadModels();
+
+drawChat();
+drawCode();
+try {
+  await moveOldWork();
+  let last = null;
+  try { last = localStorage.getItem(PROJECT_STORE); } catch { /* none */ }
+  if (last) await openProject(last);
+} catch {
+  remember(null); // the folder is gone
+}
+await drawProjects();
+drawChat();
+drawCode();

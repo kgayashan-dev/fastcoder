@@ -30,6 +30,8 @@ EXTENSIONS = {
 
 def default_name(lang, existing):
     """A name for a block without one: the project's only file of that kind, if any."""
+    if lang == "edit":  # the only file, or a name that shows what is wrong
+        return existing[0] if len(existing) == 1 else "an unnamed file"
     extension = EXTENSIONS.get(lang, "txt")
     same_kind = [name for name in existing if name.endswith(f".{extension}") and name != "base.css"]
     if len(same_kind) == 1:
@@ -57,6 +59,7 @@ class StreamSplitter:
         self.line = ""        # held-back start of the current line
         self.at_start = True  # nothing from the current line has been sent yet
         self.fence = 0        # backticks in the open fence; 0 means prose
+        self.file = ""        # name of the file in the open fence
 
     def feed(self, text):
         events = []
@@ -79,17 +82,28 @@ class StreamSplitter:
     def _full_line(self, events):
         line, self.line = self.line, ""
         match = FENCE_OPEN.match(line.rstrip("\r\n"))
+        if match and self.fence and len(match[1]) >= self.fence and self._is_next_file(match[2]):
+            # The model forgot to close the block before it started the next file.
+            self.fence = 0
+            events.append({"type": "file_end"})
         if match and not self.fence:
             self.fence = len(match[1])
             lang, name = parse_info(match[2], self.existing)
             if name not in self.existing:
                 self.existing.append(name)
+            self.file = name
             events.append({"type": "file_start", "lang": lang, "name": name})
         elif match and len(match[1]) >= self.fence and not match[2].strip():
             self.fence = 0
             events.append({"type": "file_end"})
         else:
             self._emit(line, events)
+
+    def _is_next_file(self, info):
+        """True for "javascript app.js". In a Markdown file it can be real content."""
+        language, _, name = info.strip().partition(" ")
+        known = language.lower() in EXTENSIONS or language == "edit"
+        return known and "." in name and not self.file.endswith(".md")
 
     def _emit(self, text, events):
         kind = "code" if self.fence else "chat"

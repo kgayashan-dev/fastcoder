@@ -17,8 +17,11 @@
     <header>
       <h1>Fastcoder</h1>
       <select id="model" aria-label="Model" disabled><option>Connecting</option></select>
-      <button type="button" id="clear" class="quiet">New chat</button>
     </header>
+    <div class="projectbar">
+      <select id="project" aria-label="Project"></select>
+      <button type="button" id="clear" class="quiet">New project</button>
+    </div>
     <div id="log" role="log" tabindex="0" aria-label="Messages"></div>
     <form id="composer">
       <label for="prompt" class="hidden">What should the code do?</label>
@@ -45,7 +48,7 @@
       </div>
     </header>
     <div class="stage">
-      <p id="empty">Code appears here while the model writes it. You can edit it, and your edits go along with your next request.</p>
+      <p id="empty">Code appears here while the model writes it. Each project is a folder on this computer, so you can open it in any editor too.</p>
       <div class="editor" id="editor" hidden>
         <pre id="gutter" aria-hidden="true"></pre>
         <div class="surface">

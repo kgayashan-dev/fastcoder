@@ -57,6 +57,72 @@ function probe(token) {
     .map((element) => element.textContent.trim()).filter(Boolean).join("|");
   const words = (text) => (text ?? "").trim().replace(/\s+/g, " ").slice(0, 80);
 
+  // Notice whether an action has any effect: a change to the page, a scroll or a message.
+  let effects = 0;
+  const noted = () => { effects += 1; };
+  new MutationObserver(noted).observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  for (const name of ["confirm", "prompt", "scrollTo", "scrollBy", "scroll", "print", "open"]) window[name] = noted;
+  let messages = 0;
+  window.alert = () => { messages += 1; noted(); };
+  Element.prototype.scrollIntoView = noted;
+  HTMLFormElement.prototype.submit = noted;
+  addEventListener("submit", (event) => {
+    if (event.defaultPrevented) return;
+    event.preventDefault();
+    add(`Sending the form ${event.target.id ? `#${event.target.id}` : ""} reloads the page. Handle its "submit" event and call event.preventDefault()`);
+  });
+  async function hasEffect(action) {
+    await pause(30);
+    effects = 0;
+    action();
+    await pause(40);
+    return effects > 0;
+  }
+
+  const SAMPLES = { email: "nimal@example.com", tel: "0771234567", number: "2", date: "2030-01-15", url: "https://example.com", password: "Sample-123" };
+  function fillIn(field) {
+    if (field.type === "checkbox" || field.type === "radio") field.checked = true;
+    else if (field.localName === "select") field.value = [...field.options].find((option) => option.value)?.value ?? field.value;
+    else if (/phone|mobile|tel/i.test(field.name + field.id)) field.value = SAMPLES.tel;
+    else if (/mail/i.test(field.name + field.id)) field.value = SAMPLES.email;
+    else field.value = SAMPLES[field.type] ?? (/address|street/i.test(field.name + field.id) ? "12 Main Street" : "Nimal Perera");
+    for (const type of ["input", "change", "blur"]) field.dispatchEvent(new Event(type, { bubbles: type !== "blur" }));
+  }
+
+  async function tryForms() {
+    for (const form of [...document.forms].slice(0, 4)) {
+      const fields = [...form.elements].filter((field) => field.matches("input, textarea, select") && !["hidden", "submit", "button", "search"].includes(field.type));
+      if (!fields.length) continue;
+      const name = form.id ? `The form #${form.id}` : "The form";
+      const send = [...form.elements].find((field) => field.matches("button:not([type=button], [type=reset]), input[type=submit]"))
+        ?? [...form.elements, ...form.querySelectorAll("button")].find((field) => /send|submit|order|subscribe|sign|save|book|confirm|pay/i.test(field.textContent));
+      if (!send) { add(`${name} has no button to send it. Add <button type="submit"> inside the form`); continue; }
+      if (fields.every((field) => field.closest(".grid, article"))) continue;
+      const header = document.querySelector("header")?.textContent ?? "";
+      const isOrder = /checkout|order/i.test(form.id + form.className + send.textContent) && /(cart|bag|basket)\D*[1-9]/i.test(header);
+      fields.forEach(fillIn);
+      when = `after sending ${name.toLowerCase()} with good values`;
+      if (!form.noValidate && !form.checkValidity()) continue; // it wants something that this test can't guess
+      messages = 0;
+      if (!await hasEffect(() => send.click())) add(`Sending ${name.toLowerCase()} with good values does nothing. Handle its "submit" event and show a message`);
+      await pause(200);
+      if (messages > 1) add(`${name} shows its message ${messages} times when it is sent once, because both the button's click and the form's "submit" event handle it. Keep only the "submit" handler`);
+      if (isOrder && document.querySelector("header").textContent === header) add("After a complete order the cart still has the items. Empty the cart when the order is done");
+    }
+  }
+
+  const quiet = /^(close|cancel|back|all|\W+)$|\d/i; // may rightly have nothing to do
+  async function tryButtons() {
+    for (const button of [...document.querySelectorAll("button")].slice(0, 40)) {
+      if (!button.isConnected) continue;
+      const name = words(button.textContent) || words(button.getAttribute("aria-label")) || "a button";
+      when = `after pressing "${name}"`;
+      const works = await hasEffect(() => button.click());
+      const excused = quiet.test(name) || button.disabled || button.form || button.ariaPressed === "true" || button.matches(".active");
+      if (!works && !excused) add(`Pressing "${name}"${button.id ? ` (#${button.id})` : ""} does nothing. Add its code in the script`);
+    }
+  }
+
   async function useControl(element, value) {
     element.value = value;
     const before = mainText();
@@ -162,11 +228,8 @@ function probe(token) {
     }
     await trySearchAndSort();
     await tryShopping();
-    for (const button of [...document.querySelectorAll("button")].slice(0, 40)) {
-      const name = (button.textContent.trim() || button.getAttribute("aria-label") || "a button").replace(/\s+/g, " ").slice(0, 40);
-      when = `after pressing "${name}"`;
-      button.click();
-    }
+    await tryForms();
+    await tryButtons();
     await pause(300);
   };
   addEventListener("load", async () => {
@@ -197,20 +260,13 @@ export function missingElements(files, pageName) {
   return problems;
 }
 
-// Small models sometimes answer with only the lines they changed, which would
-// replace a whole file with a fragment.
-export function shrunkFiles(before, after) {
-  return Object.keys(before).filter((name) =>
-    /\.(js|html?)$/i.test(name) && before[name].length > 600 && (after[name] ?? "").length < before[name].length * 0.45);
-}
-
 // Returns { problems, inventory }, or null if the page couldn't be tested.
 export async function checkPage(files, signal) {
   const name = mainPage(files);
   if (!name) return null;
   const token = crypto.randomUUID();
   const frame = document.createElement("iframe");
-  frame.setAttribute("sandbox", "allow-scripts");
+  frame.setAttribute("sandbox", "allow-scripts allow-forms");
   frame.setAttribute("aria-hidden", "true");
   frame.tabIndex = -1;
   frame.className = "test-frame";
