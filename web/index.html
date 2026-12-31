@@ -42,6 +42,7 @@
       <button type="button" class="soft" id="show-code" hidden><svg><use href="#i-code"/></svg>Code</button>
       <span id="place" class="badge">Connecting</span>
     </header>
+    <button type="button" id="progress" hidden></button>
     <div id="log" role="log" tabindex="0" aria-label="Messages"></div>
     <section id="welcome">
       <svg class="brand"><use href="#i-brand"/></svg>
@@ -56,7 +57,7 @@
       <div class="actions">
         <button type="button" class="icon" id="attach" aria-label="Attach text or code files"><svg><use href="#i-attach"/></svg></button>
         <input type="file" id="file" multiple hidden>
-        <button type="button" id="mode" title="Agent writes, tests and repairs files. Chat only answers.">Agent</button>
+        <select id="mode" aria-label="Mode" title="Agent does one task. Plan splits a big task into steps. Chat only answers."><option value="agent">Agent</option><option value="plan">Plan</option><option value="chat">Chat</option></select>
         <button type="button" id="think" aria-pressed="false" title="Let the model reason before it answers. Much slower, better for hard problems.">Think</button>
         <select id="model" aria-label="Model"><option value="">Auto model</option></select>
         <button type="submit" id="send" aria-label="Send"><svg><use href="#i-send"/></svg></button>

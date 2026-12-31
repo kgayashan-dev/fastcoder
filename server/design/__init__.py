@@ -48,8 +48,21 @@ toggle "open" on nav); site-footer
 - Questions: plain <details><summary>, no class needed"""
 
 
+BACKEND = re.compile(r"\b(back-?end|api|server|database|sqlite|node(\.?js)?|express|fastapi|flask|django|asp\.?net|python|php|laravel)\b|\.net\b", re.I)
+
+
+def needs_backend(text):
+    return bool(BACKEND.search(text))
+
+
 def has_page(files):
     return any(file["name"].lower().endswith((".html", ".htm")) for file in files)
+
+
+def is_static_site(files):
+    """True if there is nothing here that a command could run."""
+    static = (".html", ".htm", ".css", ".js", ".svg", ".md", ".txt")
+    return all(file["name"].lower().endswith(static) for file in files)
 
 
 def is_web_request(text, files):

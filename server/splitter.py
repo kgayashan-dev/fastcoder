@@ -11,6 +11,9 @@ Prose goes to the chat panel and fenced blocks go to the code panel. Tokens can
 be cut anywhere, even in the middle of a fence, so the start of a line is held
 back only while it could still turn out to be a fence. All other text is passed
 on at once.
+
+A run block, or a shell block without a file name, is a command to approve. It is sent
+on as one event when it is complete.
 """
 
 import re
@@ -26,6 +29,21 @@ EXTENSIONS = {
     "kotlin": "kt", "swift": "swift", "dart": "dart", "sql": "sql",
     "bash": "sh", "sh": "sh", "shell": "sh", "yaml": "yml", "markdown": "md",
 }
+
+
+SHELLS = {"bash", "sh", "shell", "zsh", "console", "terminal", "cmd", "powershell"}
+
+
+def is_command(info):
+    """True for "run" and for "bash", but not for "bash deploy.sh", which is a file."""
+    language, _, rest = info.strip().partition(" ")
+    return language.lower() == "run" or (language.lower() in SHELLS and not rest.strip())
+
+
+def tidy_command(text):
+    """Leave out comments, blank lines and the "$ " that some models copy from terminals."""
+    lines = [re.sub(r"^\s*\$ ", "", line).rstrip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line.strip() and not line.lstrip().startswith("#"))
 
 
 def default_name(lang, existing):
@@ -60,6 +78,7 @@ class StreamSplitter:
         self.at_start = True  # nothing from the current line has been sent yet
         self.fence = 0        # backticks in the open fence; 0 means prose
         self.file = ""        # name of the file in the open fence
+        self.command = None   # text of the open run block
 
     def feed(self, text):
         events = []
@@ -84,9 +103,12 @@ class StreamSplitter:
         match = FENCE_OPEN.match(line.rstrip("\r\n"))
         if match and self.fence and len(match[1]) >= self.fence and self._is_next_file(match[2]):
             # The model forgot to close the block before it started the next file.
-            self.fence = 0
-            events.append({"type": "file_end"})
-        if match and not self.fence:
+            self._close(events)
+        if match and not self.fence and is_command(match[2]):
+            self.fence = len(match[1])
+            self.file = ""
+            self.command = match[2].strip().partition(" ")[2] + "\n"
+        elif match and not self.fence:
             self.fence = len(match[1])
             lang, name = parse_info(match[2], self.existing)
             if name not in self.existing:
@@ -94,18 +116,32 @@ class StreamSplitter:
             self.file = name
             events.append({"type": "file_start", "lang": lang, "name": name})
         elif match and len(match[1]) >= self.fence and not match[2].strip():
-            self.fence = 0
-            events.append({"type": "file_end"})
+            self._close(events)
         else:
             self._emit(line, events)
+
+    def _close(self, events, incomplete=False):
+        self.fence = 0
+        text, self.command = self.command, None
+        if text is None:
+            events.append({"type": "file_end", **({"incomplete": True} if incomplete else {})})
+        elif text.lstrip().startswith("#!"):  # a script, not a command
+            name = default_name("bash", self.existing)
+            events += [{"type": "file_start", "lang": "bash", "name": name},
+                       {"type": "code", "text": text.lstrip()}, {"type": "file_end"}]
+        elif tidy_command(text) and not incomplete:
+            events.append({"type": "command", "text": tidy_command(text)})
 
     def _is_next_file(self, info):
         """True for "javascript app.js". In a Markdown file it can be real content."""
         language, _, name = info.strip().partition(" ")
         known = language.lower() in EXTENSIONS or language == "edit"
-        return known and "." in name and not self.file.endswith(".md")
+        return (known and "." in name or language.lower() == "run") and not self.file.endswith(".md")
 
     def _emit(self, text, events):
+        if self.command is not None:
+            self.command += text
+            return
         kind = "code" if self.fence else "chat"
         if events and events[-1]["type"] == kind:
             events[-1]["text"] += text
@@ -118,6 +154,5 @@ class StreamSplitter:
         if self.line:
             self._full_line(events)
         if self.fence:  # cut off in the middle of a file
-            self.fence = 0
-            events.append({"type": "file_end", "incomplete": True})
+            self._close(events, incomplete=True)
         return events

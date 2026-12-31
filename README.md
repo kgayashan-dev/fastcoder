@@ -29,8 +29,8 @@ listed too, but they are never the default, because they can cost money.
 
 ### The controls
 
-- **Agent / Chat** below the message box: Agent writes, tests and repairs files. Chat only
-  answers.
+- **Agent / Plan / Chat** below the message box: Agent does one task. Plan splits a big task
+  into steps. Chat only answers.
 - **Think** lets the model reason before it answers. That is much slower, so it is off at
   first. The agent turns it on by itself when a quick repair didn't work.
 - **Auto model** uses the default model. The badge at the top right says whether the chosen
@@ -75,6 +75,40 @@ It sends the errors back to the model for up to three repairs. It undoes a repai
 makes no progress or empties the page. When the
 page runs, it also asks the model to compare your request with a list of what is really
 on the page (`server/review.py`), to catch features that were left out. The code is in `web/check.js`.
+A page that gets its data from its own backend is not tested this way, because the sandbox
+has no server. Start the server from its card and try the page yourself.
+
+### Plans for big tasks
+
+Choose **Plan** below the message box and describe the whole goal. The model answers with a
+list of small steps. Change, add or remove steps, then press **Start**. Fastcoder does one
+step at a time: it writes the files, tests them, repairs what fails, and waits for you when
+a command needs approval. If a step can't be finished, the plan pauses, and you choose
+whether to try again or go on. You can close the page and continue later.
+
+Each step starts with a fresh history: the model gets the plan, the current files and only
+this step. That is what lets a small model finish a long task. The code is in
+`server/planner.py` and `web/plan.js`.
+
+### Commands, with your approval
+
+The agent can suggest a command, such as `python -m pytest` or `dotnet build`. It appears as
+a card in the chat, and nothing runs until you press **Run**. If the command fails, the
+output goes back to the model, which fixes the files and offers the command again. If it
+works, the model checks whether a part of your request is still missing.
+
+- Commands run in the project folder and get no keyboard input.
+- If the model writes tests and forgets to run them, Fastcoder offers the test command itself:
+  pytest, `npm test`, `dotnet test` or `dotnet build`.
+- A web server keeps running in the background, with **Open** and **Stop** on its card. It
+  ends when you stop it, open another chat or close the page.
+- Python projects get their own environment in `.venv`, so packages don't mix.
+- On macOS a sandbox lets commands write only to the project, temporary folders and package
+  caches, and hides SSH and cloud keys. On Linux and Windows there is no sandbox. It
+  prevents accidents, but it is not a wall against hostile code, so read each command
+  before you run it.
+- Only the Fastcoder page on the same computer can start commands. `RUN_COMMANDS=0` turns
+  the feature off. The code is in `server/commands.py`.
 
 ### Compare two models
 
@@ -95,6 +129,7 @@ For any other server that speaks the OpenAI format, set these before you start:
 | `MAX_TOKENS` | Longest reply, 16384 by default |
 | `MAX_CONTEXT_CHARS` | Most text sent to the model, 60000 characters by default |
 | `ALLOWED_HOSTS` | Host names the app answers to, `localhost,127.0.0.1` by default |
+| `RUN_COMMANDS=0` | Turns commands off |
 | `DEMO=1` | Forces the demo |
 
 There are no user accounts. Add a login and rate limits before you put it online.

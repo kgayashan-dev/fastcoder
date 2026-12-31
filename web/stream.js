@@ -1,13 +1,20 @@
 // Send one request to the server and yield its events as they arrive.
 
-export async function* streamReply(body, signal) {
-  const response = await fetch("/api/generate", {
+const LAST = ["done", "error", "exit"];
+
+export const streamReply = (body, signal) => readEvents("/api/generate", body, signal);
+
+export async function* readEvents(path, body, signal) {
+  const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal,
   });
-  if (!response.ok) throw new Error(`The server answered ${response.status}.`);
+  if (!response.ok) {
+    const { detail } = await response.json().catch(() => ({}));
+    throw new Error(typeof detail === "string" ? detail : `The server answered ${response.status}.`);
+  }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
   let finished = false;
@@ -18,7 +25,7 @@ export async function* streamReply(body, signal) {
     rest = lines.pop();
     for (const line of lines) {
       const event = JSON.parse(line);
-      finished ||= event.type === "done" || event.type === "error";
+      finished ||= LAST.includes(event.type);
       yield event;
     }
   }

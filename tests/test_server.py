@@ -1,8 +1,10 @@
 import asyncio
 import io
 import json
+import os
 import random
 import re
+import time
 import zipfile
 
 import httpx
@@ -13,8 +15,10 @@ from server import providers
 from server.app import GenerateRequest, app, build_messages, generate_events
 from server.design import BASE_CSS, EXAMPLE, plan
 from server.design.repair import contrast, repair, theme_of
-from server import projects
+from server import commands, projects
+from server.commands import run_events
 from server.edits import apply_edits
+from server.planner import read_steps
 from server.providers import ModelError, OpenAICompatibleProvider
 from server.splitter import StreamSplitter, parse_info
 
@@ -469,3 +473,160 @@ def test_thinking_is_off_unless_asked_and_has_a_fallback(monkeypatch):
 
     assert asyncio.run(go(False)) == ["chat", "done"] and sent == ["none", None]
     assert asyncio.run(go(True)) == ["chat", "done"] and sent[2:] == [None]
+
+
+def commands_in(text, cut=1):
+    chunks = [text[i:i + cut] for i in range(0, len(text), cut)]
+    chat, files, events = run(chunks)
+    return [e["text"] for e in events if e["type"] == "command"], files, chat
+
+
+def test_run_blocks_become_commands_and_scripts_stay_files():
+    text = "Hi.\n```python app.py\nx = 1\n```\n```run\n# test it\n$ python app.py\n```\nThen\n```bash\nnpm test\n```\n" \
+           "```sh\n#!/bin/sh\nls\n```\n```bash deploy.sh\necho hi\n```\n"
+    for cut in (1, 7, 500):
+        found, files, chat = commands_in(text, cut)
+        assert found == ["python app.py", "npm test"] and chat == "Hi.\nThen\n"
+        assert files == {"app.py": "x = 1\n", "deploy.sh": "echo hi\n", "main.sh": "#!/bin/sh\nls\n"}
+    # forgotten and missing ends
+    assert commands_in("```js a.js\n1\n```run\nnode a.js\n```\n")[:2] == (["node a.js"], {"a.js": "1\n"})
+    assert commands_in("```run\npip install x\n```python b.py\n2\n```\n")[:2] == (["pip install x"], {"b.py": "2\n"})
+    assert commands_in("```run npm test\n```\n")[0] == ["npm test"]
+    assert commands_in("```run\nrm -r half")[0] == []  # never offer a command that was cut off
+
+
+HERE = {"base_url": "http://localhost:8000", "client": ("127.0.0.1", 5000)}
+PAGE = {"origin": "http://localhost:8000"}
+
+
+def run_in(client, command, project="P"):
+    with client.stream("POST", f"/api/projects/{project}/run", json={"command": command}, headers=PAGE) as response:
+        assert response.status_code == 200
+        events = [json.loads(line) for line in response.iter_lines()]
+    return "".join(e["text"] for e in events if e["type"] == "output"), events
+
+
+def test_commands_run_in_the_project(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "ROOT", tmp_path)
+    monkeypatch.setenv("MODEL_API_KEY", "hidden")
+    (tmp_path / "P").mkdir()
+    with TestClient(app, **HERE) as client:
+        output, events = run_in(client, "pwd; echo [$MODEL_API_KEY]; cat; echo oops >&2; exit 3")
+        assert str(tmp_path / "P") in output and "[]" in output and "oops" in output
+        assert events[-1]["type"] == "exit" and events[-1]["code"] == 3
+        assert run_in(client, "false\necho no")[0] == ""  # stops at the first error
+        output, events = run_in(client, "sleep 60 & echo $! > pid; echo ok")
+        assert output == "ok\n" and events[-1]["seconds"] < 3
+        time.sleep(0.3)
+        assert not alive(int((tmp_path / "P/pid").read_text()))
+        output, _ = run_in(client, "yes | head -c 3000000; echo end")
+        assert len(output) < 1_000_000 and output.endswith("end\n")
+        output, _ = run_in(client, "python -c 'import sys; print(sys.prefix)'")
+        assert str(tmp_path / "P/.venv") in output
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return "Z" not in open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1][:3] if os.path.exists("/proc") else True
+    except ProcessLookupError:
+        return False
+
+
+def test_a_server_is_noticed_and_ends_with_the_page(tmp_path):
+    async def go():
+        closed, seen = False, []
+
+        async def gone():
+            return closed
+        async for event in run_events("echo Listening on http://0.0.0.0:8123; echo $$ > pid; exec sleep 60", tmp_path, gone):
+            seen.append(event)
+            closed = event["type"] == "serving"
+        return seen
+
+    seen = asyncio.run(go())
+    assert seen[-1] == {"type": "serving", "url": "http://localhost:8123"}
+    time.sleep(0.3)
+    assert not alive(int((tmp_path / "pid").read_text()))
+
+
+def test_only_this_page_on_this_computer_can_run_commands(tmp_path, monkeypatch):
+    monkeypatch.setattr(projects, "ROOT", tmp_path)
+    (tmp_path / "P").mkdir()
+    url, body = "/api/projects/P/run", {"command": "touch bad"}
+    with TestClient(app, **HERE) as client:
+        for origin in ("null", "http://localhost:3000", "https://evil.example"):
+            assert client.post(url, json=body, headers={"origin": origin}).status_code == 403
+            assert client.post("/api/projects", json={"name": "X"}, headers={"origin": origin}).status_code == 403
+        assert client.post(url, json=body).status_code == 403  # no origin at all
+        assert client.post("/api/projects/..%2F..%2Fetc/run", json=body, headers=PAGE).status_code in (400, 404, 405)
+        monkeypatch.setenv("RUN_COMMANDS", "0")
+        assert client.post(url, json=body, headers=PAGE).status_code == 403
+        monkeypatch.delenv("RUN_COMMANDS")
+    with TestClient(app, base_url="http://localhost:8000", client=("192.168.1.9", 5000)) as client:
+        assert client.post(url, json=body, headers=PAGE).status_code == 403
+    assert not (tmp_path / "P/bad").exists() and not (tmp_path / "X").exists()
+
+
+def test_mac_sandbox_limits_writing(tmp_path, monkeypatch):
+    monkeypatch.setattr(commands.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(commands, "SANDBOX", "/bin/sh")  # only has to exist
+    line = commands.command_line("ls", tmp_path)
+    assert f"W0={tmp_path.resolve()}" in line and line[-1] == "ls" and "(deny file-write*)" in line[line.index("-p") + 1]
+    assert any(part.startswith("P0=") and part.endswith("/.ssh") for part in line)
+
+
+def test_plans_are_read_from_the_answers_of_small_models(monkeypatch):
+    answer = "Here is the plan:\n\n1. **Data**: Create data.js with 8 products.\n   - id and name\n2) Page: Create index.html: a list.\n" \
+             "Step 3: Add tests for every function in the file\n"
+    assert read_steps(answer) == [
+        {"title": "Data", "detail": "Create data.js with 8 products. id and name"},
+        {"title": "Page", "detail": "Create index.html: a list."},
+        {"title": "Add tests for every function in", "detail": "Add tests for every function in the file"},
+    ]
+    assert read_steps("I can't do that.") == [] and len(read_steps("1. a: b\n" * 30)) == 10
+
+    def handler(req):
+        text = "Sorry" if "zzz" in req.content.decode() else answer
+        return httpx.Response(200, text=f'data: {json.dumps({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})}\n\n')
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient",
+                        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+    with TestClient(app) as client:
+        app.state.provider = OpenAICompatibleProvider("http://model/v1", "m")
+        assert len(client.post("/api/plan", json={"request": "A shop"}).json()["steps"]) == 3
+        assert client.post("/api/plan", json={"request": "zzz"}).status_code == 502
+
+
+def test_a_page_with_a_server_can_still_run_commands(monkeypatch):
+    sent = []
+
+    def handler(req):
+        sent.append(json.loads(req.content)["messages"][0]["content"])
+        return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}\n\n')
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient",
+                        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+
+    async def go(text, about=None):
+        body = GenerateRequest(messages=[{"role": "user", "content": text}], about=about)
+        return [e async for e in generate_events(OpenAICompatibleProvider("http://model/v1", "m"), body)]
+
+    asyncio.run(go("A website for a cafe"))
+    asyncio.run(go("A web app with an Express backend"))
+    events = asyncio.run(go("Goal: a website with a Node API. Do step 1", about="Create server.js with the routes"))
+    assert ["run block" in text for text in sent] == [False, True, True]
+    assert "base.css" in sent[0] and "base.css" not in sent[2] and events[0]["type"] == "chat"
+
+
+def test_a_long_wait_can_be_explained(monkeypatch):
+    def handler(req):
+        return httpx.Response(200, json={"models": [{"name": "other:7b"}]} if req.url.path == "/api/ps" else {"data": []})
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient",
+                        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+    with TestClient(app) as client:
+        app.state.provider = OpenAICompatibleProvider("http://localhost:11434/v1", "m")
+        assert client.get("/api/loaded").json() == {"loaded": ["other:7b"]}
+        app.state.provider = OpenAICompatibleProvider("https://cloud.example/v1", "m")
+        assert client.get("/api/loaded").json() == {"loaded": None}

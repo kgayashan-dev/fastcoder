@@ -94,6 +94,38 @@ th, td { text-align: left; padding: 7px 14px 7px 0; border-bottom: 1px solid var
 .filelink svg { width: 16px; height: 16px; color: var(--blue-text); }
 .filelink.writing { border-color: var(--amber); }
 .message .fixes { margin-bottom: 8px; font-size: 14px; color: var(--soft); white-space: pre-wrap; }
+.command { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--side); overflow: hidden; }
+.command.waiting-for-you { border-color: #4a6db5; }
+.command pre { margin: 0; padding: 12px 14px; font: 13.5px/20px var(--code-font); white-space: pre-wrap; outline-offset: -2px; }
+.command .warning { padding: 0 14px 8px; font-size: 14px; color: var(--amber); }
+.commandrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; border-top: 1px solid var(--line); font-size: 14px; }
+.commandstate { flex: 1; min-width: 140px; color: var(--soft); }
+.command.done .commandstate { color: var(--green); }
+.command.failed .commandstate { color: #ff9d98; }
+.command:is(.running, .serving) .commandstate { color: var(--amber); }
+.commandrow .main { padding: 5px 14px; border-radius: 8px; background: var(--blue); color: white; }
+.commandrow .main:hover { background: #4f7fe0; }
+.command details { border-top: 1px solid var(--line); font-size: 14px; }
+.command summary { padding: 7px 14px; color: var(--soft); cursor: pointer; }
+.command .output { max-height: 280px; overflow: auto; padding-top: 2px; font-size: 13px; color: #cdd3df; scrollbar-width: thin; scrollbar-color: #3a4252 transparent; }
+.plan { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--side); overflow: hidden; }
+.plan.draft { border-color: #4a6db5; }
+.steps { margin: 0; padding: 12px 14px 12px 40px !important; }
+.steps li { padding: 4px 0; margin: 0 !important; color: var(--soft); }
+.steps li::marker { font-variant-numeric: tabular-nums; }
+.steps strong { font-weight: 500; }
+.steps span { display: block; font-size: 14px; line-height: 1.5; }
+.steps .working { color: var(--text); }
+.steps .working::marker { color: var(--amber); }
+.steps .done { color: var(--green); }
+.draft .steps li { color: var(--text); }
+.draft .steps li > * { vertical-align: top; margin-top: -5px; }
+.steps textarea { width: calc(100% - 38px); field-sizing: content; min-height: 34px; padding: 5px 8px; resize: none; border: 1px solid transparent; border-radius: 7px; background: none; font-size: 14px; line-height: 1.5; }
+.steps textarea:is(:hover, :focus) { border-color: #414a5c; background: var(--ground); }
+.steps .icon { display: inline-grid; margin-left: 4px; color: var(--soft); font-size: 18px; }
+.plan.done .commandstate { color: var(--green); }
+.plan.paused .commandstate { color: var(--amber); }
+#progress { margin: 0 16px; padding: 6px 12px; border-radius: 8px; text-align: left; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; background: linear-gradient(#24395f, #24395f) 0 / var(--done, 0%) 100% no-repeat var(--raised); }
 .waiting { width: 9px; height: 18px; background: var(--amber); }
 .test-frame { position: fixed; left: -9999px; width: 390px; height: 800px; border: 0; }
 
@@ -115,7 +147,7 @@ body:not(.fresh) #welcome, body.fresh #log { display: none; }
 #think { padding: 3px 12px; border-radius: 99px; font-size: 14px; color: var(--soft); box-shadow: inset 0 0 0 1px #414a5c; }
 #think:hover:not(:disabled) { color: var(--text); }
 #think[aria-pressed=true] { background: #24395f; color: #a9c5ff; box-shadow: none; }
-#mode { padding: 3px 12px; border-radius: 99px; background: #343c4d; font-size: 14px; }
+#mode { padding: 4px 8px 4px 10px; border-radius: 99px; background: #343c4d; font-size: 14px; }
 #mode:hover:not(:disabled) { background: #40495d; }
 select { background: var(--raised); border: 0; border-radius: 8px; padding: 5px 4px; }
 #model { min-width: 0; max-width: 230px; color: var(--soft); font-size: 14px; }

@@ -1,8 +1,10 @@
 import { checkPage } from "./check.js";
+import { checkFor, drawCommand, follow, shorten, updateOutput } from "./commands.js";
 import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
 import { renderMarkdown } from "./markdown.js";
-import { buildPage, mainPage } from "./page.js";
+import { buildPage, mainPage, needsServer } from "./page.js";
+import { drawPlan, nextStep, planText, stepPrompt, stepRequest } from "./plan.js";
 import { createProject, listProjects, projectName, readProject, removeProject, renameProject, saveChanges } from "./projects.js";
 import { streamReply } from "./stream.js";
 
@@ -17,12 +19,13 @@ const IMPROVE = "Improve this page. Rewrite index.html only: make the headline s
   "next to each other look alike. Keep every id, every script and every feature. " +
   "Change style.css only if the colours don't suit the subject.";
 const FIX_ROUNDS = 3;
+const MOST_STEPS = 8; // automatic replies to command results, for one request
 const STARTERS = [
   "Build a website for a small coffee shop",
   "Write a Python script that totals a CSV column by group",
 ];
 
-// messages: {role, text, files, error}. files: name -> {content, history: [earlier versions]}
+// messages: {role, text, files, commands, error}. files: name -> {content, history: [earlier versions]}
 const emptyState = () => ({ project: null, messages: [], files: {}, active: null });
 let state = emptyState();
 let onDisk = {};         // name -> text, as last read or saved
@@ -37,6 +40,8 @@ let projects = [];       // {name, modified}, newest first
 let attached = [];       // {name, content} to add with the next message
 let settings = { think: false, mode: "agent", autoTest: true, sidebar: true };
 let paintQueued = false;
+const jobs = new Map();  // command -> AbortController, while it runs
+const cards = new WeakMap(); // command -> its card on the page
 let thinkingSince = 0;   // 0 when the model is not thinking
 
 function icon(name) {
@@ -95,12 +100,19 @@ function remember(project) {
 }
 
 async function openProject(name) {
+  stopJobs();
   await save();
   const project = await readProject(name);
   const files = Object.fromEntries(project.files.map(({ name: file, content }) => [file, { content, history: [] }]));
   state = { project: name, messages: project.chat, files, active: mainPage(fileNames(files)) ?? Object.keys(files)[0] ?? null };
   onDisk = fileTexts();
   chatOnDisk = JSON.stringify(state.messages);
+  // A command ends with the page that started it.
+  for (const command of state.messages.flatMap((message) => message.commands ?? [])) {
+    if (["running", "serving"].includes(command.state)) command.state = "stopped";
+  }
+  const plan = activePlan();
+  if (plan) Object.assign(plan, { state: "paused", why: "Paused when the page closed" });
   remember(name);
   setPreview(false);
   status(project.left_out.length ? `Left out ${project.left_out.length} large or binary files` : "");
@@ -129,7 +141,7 @@ async function refresh() {
   }
   onDisk = texts;
   const chat = JSON.stringify(project.chat);
-  if (chat !== chatOnDisk) {
+  if (chat !== chatOnDisk && !jobs.size) {
     state.messages = project.chat;
     chatOnDisk = chat;
     drawChat();
@@ -243,6 +255,8 @@ function drawMessage(message) {
     }
     node.append(links);
   }
+  if (message.plan) node.append(planCard(message.plan));
+  for (const command of message.commands ?? []) node.append(commandCard(message, command));
   const notes = [message.fixes?.length && `Fixed automatically\n${message.fixes.join("\n")}`, message.check].filter(Boolean);
   for (const text of notes) {
     node.append(Object.assign(document.createElement("p"), { className: "fixes", textContent: text }));
@@ -256,6 +270,7 @@ function drawChat() {
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
   document.body.classList.toggle("fresh", !state.messages.length);
   log.replaceChildren(...state.messages.map(drawMessage));
+  drawProgress();
   if (atBottom) log.scrollTop = log.scrollHeight;
 }
 
@@ -445,6 +460,9 @@ function handle(event, reply) {
       reply.fixes = [...(reply.fixes ?? []), `${event.name}: ${event.notes.join(", ")}`];
       drawCode();
       break;
+    case "command":
+      reply.commands = [...(reply.commands ?? []), { text: event.text }];
+      break;
     case "error":
       state.messages.push({ role: "assistant", text: event.message, error: true });
       drawChat();
@@ -462,29 +480,52 @@ function handle(event, reply) {
   }
 }
 
-// Ask the model once. Returns "done", "partial", "stopped" or "failed".
-async function askModel(text, { polish = false, label, mode = "agent", think = settings.think } = {}) {
-  let outcome = "failed";
+// If the first word takes long, say why. Returns a function that stops the explanations.
+function explainWait() {
+  const wanted = $("model").value || server?.model;
+  const timer = setInterval(async () => {
+    const { loaded } = await fetch("/api/loaded").then((response) => response.json()).catch(() => ({}));
+    if (!loaded || over) return;
+    if (loaded.includes(wanted)) status("The model is reading the request");
+    else if (loaded.length) status(`Waiting: another program is using ${loaded.join(", ")} in Ollama. Close it, or choose that model here`);
+    else status(`Loading ${wanted} into memory`);
+  }, 8000);
+  let over = false;
+  return () => { over = true; clearInterval(timer); };
+}
+
+// Make sure that there is a project folder, and add the attached files.
+async function prepare(text) {
   if (!state.project) {
     try {
       await startProject(text);
     } catch (error) {
       status(`Couldn't make a project folder: ${error.message}`);
-      return outcome;
+      return false;
     }
   }
   for (const { name, content } of attached) replaceFile(name, content);
   attached = [];
   drawAttached();
+  return true;
+}
+
+// Ask the model once. Returns "done", "partial", "stopped" or "failed".
+// ask: for a step of a plan, the step in short. The step starts with a clean history,
+// because the files and the plan say all that matters, and a small model has little room.
+async function askModel(text, { polish = false, label, ask, mode = "agent", think = settings.think, remind = true } = {}) {
+  let outcome = "failed";
+  if (!await prepare(text)) return outcome;
+  const from = ask ? state.messages.length : label ? Math.max(0, state.messages.findLastIndex((message) => message.ask)) : 0;
   // Errors are only for the person. The code itself is sent below, as the current files.
-  const history = state.messages
-    .filter((message) => !message.error && (message.text || message.files?.length))
-    .map(({ role, text: said }) => ({
+  const history = state.messages.slice(from)
+    .filter((message) => !message.error && (message.text || message.plan || message.files?.length || message.commands?.length))
+    .map(({ role, text: said, plan, commands = [] }) => ({
       role,
-      content: said.trim() || "Done.",
+      content: [said.trim(), plan && planText(plan), ...commands.map(({ text: line }) => `\`\`\`run\n${line}\n\`\`\``)].filter(Boolean).join("\n\n") || "Done.",
     }));
   const reply = { role: "assistant", text: "", files: [] };
-  state.messages.push({ role: "user", text, label }, reply);
+  state.messages.push({ role: "user", text, label, ask }, reply);
   const body = {
     messages: [...history, { role: "user", content: text }],
     files: currentFiles(),
@@ -492,6 +533,8 @@ async function askModel(text, { polish = false, label, mode = "agent", think = s
     mode,
     think,
     polish,
+    remind,
+    about: ask,
   };
   setRunning(new AbortController());
   Object.assign(trace, { buckets: [], started: performance.now() });
@@ -501,11 +544,13 @@ async function askModel(text, { polish = false, label, mode = "agent", think = s
     if (thinkingSince) status(`Thinking, ${Math.round((performance.now() - thinkingSince) / 1000)} s`);
   }, 100);
   status("Reading the request");
+  const explained = explainWait();
   drawChat();
   $("log").scrollTop = $("log").scrollHeight;
   drawCode();
   try {
     for await (const event of streamReply(body, running.signal)) {
+      if (!["error", "done"].includes(event.type) && event.name !== "base.css") explained();
       if (event.type === "file_start") status(`Writing ${event.name}`);
       handle(event, reply);
       if (event.type === "done") outcome = ["length", "interrupted"].includes(event.finish) ? "partial" : "done";
@@ -521,7 +566,8 @@ async function askModel(text, { polish = false, label, mode = "agent", think = s
     }
   } finally {
     clearInterval(ticker);
-    if (!reply.text.trim() && !reply.files.length) {
+    explained();
+    if (!reply.text.trim() && !reply.files.length && !reply.commands) {
       if (state.messages.at(-1).error) state.messages.splice(state.messages.indexOf(reply), 1);
       else reply.text = "The model sent an empty reply. Try rewording the request.";
     }
@@ -594,7 +640,9 @@ const lastReply = () => state.messages.findLast((message) => message.role === "a
 // Look at the last reply: which edits didn't fit, what fails on the page, what is missing.
 async function inspect(request) {
   const failed = lastReply().failed ?? [];
-  if (!mainPage(state.files) || !settings.autoTest) return { problems: [], failed, works: true, sure: true, page: false };
+  if (!mainPage(state.files) || !settings.autoTest || needsServer(state.files)) {
+    return { problems: [], failed, works: true, sure: true, page: false };
+  }
   const tested = await testPage();
   if (!tested) return null;
   const works = !tested.problems.length;
@@ -617,21 +665,36 @@ function verdict(result, again) {
 async function generate(text, polish = false) {
   text = text.trim();
   if (!text || running) return;
+  const plan = activePlan();
+  if (plan) pausePlan("Paused, because you sent a message");
   await refresh();
-  if (settings.mode === "chat" && !polish) { await askModel(text, { mode: "chat" }); return; }
+  if (settings.mode === "plan" && !polish) { await makePlan(text); return; }
+  const start = state.messages.length;
+  if (await writeAndTest(text, { polish }) && settings.mode === "agent") offerCheck(start);
+  bringDown(start);
+}
+
+// Returns true if the result is good, as far as the checks can tell.
+async function writeAndTest(text, { polish = false, label, ask } = {}) {
+  if (settings.mode === "chat" && !polish && !ask) return await askModel(text, { mode: "chat" }) === "done";
   const isChange = Object.keys(state.files).length > 0 && !text.endsWith("?");
-  if (await askModel(text, { polish }) !== "done" || demo) return;
-  if (isChange && !lastReply().files?.length && !lastReply().failed?.length) {
+  if (await askModel(text, { polish, label, ask }) !== "done") return false;
+  if (demo || (ask && /already (done|there|in place|complete)/i.test(lastReply().text))) return true;
+  if (isChange && !lastReply().files?.length && !lastReply().failed?.length && !lastReply().commands) {
     const retry = `You didn't write any code. Do this request now, with edit blocks for the files that change:\n${text}`;
-    if (await askModel(retry, { polish, label: "Automatic retry, because the reply had no code" }) !== "done") return;
+    if (await askModel(retry, { polish, label: "Automatic retry, because the reply had no code" }) !== "done") return false;
   }
-  if (!lastReply().files?.length && !lastReply().failed?.length) return;
+  if (!lastReply().files?.length && !lastReply().failed?.length) return true;
+  return checkAndRepair(ask ?? text, polish);
+}
+
+async function checkAndRepair(text, polish = false) {
   const goal = polish ? "" : text;
   let result = await inspect(goal);
-  if (!result) return;
+  if (!result) return false;
   let { problems, failed } = result;
   let working = result.works ? structuredClone(state.files) : null; // the last version without errors
-  if (!problems.length && !failed.length) { note(verdict(result, false)); return; }
+  if (!problems.length && !failed.length) { note(verdict(result, false)); return true; }
   for (let round = 1; round <= FIX_ROUNDS && (problems.length || failed.length); round += 1) {
     const todo = [...failed, ...problems];
     note(`Checked the result and found:\n${list(todo)}`);
@@ -646,10 +709,10 @@ async function generate(text, polish = false) {
     if (outcome !== "done") {
       restore(saved);
       note("The fix didn't finish, so the version before it is back.");
-      return;
+      return false;
     }
     result = await inspect(goal);
-    if (!result) return;
+    if (!result) return false;
     failed = result.failed;
     const left = result.problems;
     const progress = result.works || problems.some((problem) => !left.includes(problem));
@@ -666,11 +729,276 @@ async function generate(text, polish = false) {
     const wasWorking = working && JSON.stringify(working) !== JSON.stringify(state.files) && !result.works;
     if (wasWorking) restore(working);
     const kept = wasWorking ? "\n\nThe last version that runs without errors is back." : "";
-    state.messages.push({ role: "assistant", text: `I couldn't fix everything:\n${list([...failed, ...problems])}${kept}\n\nAsk again with a smaller request, or choose a stronger model at the top.`, error: true });
+    state.messages.push({ role: "assistant", text: `I couldn't fix everything:\n${list([...failed, ...problems])}${kept}\n\nAsk again with a smaller request, or choose a stronger model below.`, error: true });
+    drawChat();
+    save();
+    return false;
+  }
+  return true;
+}
+
+// ---------- Commands ----------
+
+function commandCard(message, command) {
+  const buttons = [];
+  const add = (text, action, main) => buttons.push({ text, action, main });
+  if (jobs.has(command)) {
+    if (command.url) add("Open", () => open(command.url, "_blank", "noreferrer"), true);
+    add("Stop", () => jobs.get(command)?.abort());
+  } else if (!running) {
+    if (command.state === "failed") add("Fix it", async () => { await sendResult(command); await advance(); }, true);
+    add(command.state ? "Run again" : "Run", () => runCommand(message, command), !command.state);
+    if (!command.state) add("Skip", () => { command.state = "skipped"; drawChat(); save(); advance(); });
+  }
+  const card = drawCommand(command, buttons);
+  cards.set(command, card);
+  return card;
+}
+
+function stopJobs() {
+  for (const controller of jobs.values()) controller.abort();
+}
+
+// If the model wrote code with tests but didn't offer to run them, offer it here.
+function offerCheck(start) {
+  const fresh = state.messages.slice(start);
+  if (demo || fresh.some((message) => message.commands?.length)) return;
+  const check = checkFor(fileTexts(), fresh.flatMap((message) => message.files ?? []));
+  if (check) lastReply().commands = [{ text: check }];
+}
+
+// Commands from before the page tests belong under the newest reply.
+function bringDown(start) {
+  const fresh = state.messages.slice(start);
+  const waiting = fresh.flatMap(({ commands = [] }) => commands.filter((command) => !command.state));
+  const target = fresh.findLast((message) => message.role === "assistant" && !message.error);
+  if (!waiting.length || !target) return;
+  for (const message of fresh) {
+    if (message.commands) message.commands = message.commands.filter((command) => command.state);
+  }
+  const texts = new Set();
+  target.commands = [...(target.commands ?? []), ...waiting.filter(({ text }) => !texts.has(text) && texts.add(text))];
+  drawChat();
+  $("log").scrollTop = $("log").scrollHeight;
+  save();
+}
+
+// Run one approved command. A server keeps running while the chat goes on.
+async function runCommand(message, command) {
+  if (running || jobs.has(command)) return;
+  const controller = new AbortController();
+  setRunning(controller);
+  jobs.set(command, controller);
+  await save();
+  let next;
+  const settled = new Promise((resolve) => { next = resolve; });
+  follow(state.project, command, controller.signal, (what) => {
+    if (what === "output") { updateOutput(cards.get(command), command); return; }
+    if (command.state !== "running") {
+      if (command.state !== "serving") jobs.delete(command);
+      next();
+    }
+    drawChat();
+    saveSoon();
+  });
+  status("Running the command");
+  await settled;
+  setRunning(null);
+  status("");
+  await refresh(); // the command may have changed files
+  drawChat();
+  drawCode();
+  const waiting = message.commands.some(({ state: now }) => !now);
+  if (command.state === "failed" || (command.state === "done" && !waiting)) {
+    if (!await sendResult(command) && activePlan()) { pausePlan("Paused, because the last answer didn't finish"); return; }
+  } else if (command.state === "serving") status(`It is running at ${command.url}`);
+  await advance();
+}
+
+// A request from the user, or a step of a plan. Other messages are automatic follow-ups.
+const isRequest = (message) => message.role === "user" && (!message.label || message.ask);
+
+function lastRequest() {
+  const message = state.messages.findLast(isRequest);
+  return message?.ask ?? message?.text ?? "";
+}
+
+// Tell the model how a command went. It fixes what failed, or does what is left.
+// Returns false if the model's answer didn't finish.
+async function sendResult(command) {
+  if (running) return false;
+  const steps = state.messages.length - 1 - state.messages.findLastIndex(isRequest);
+  if (steps / 2 > MOST_STEPS) {
+    note(`I stopped after ${MOST_STEPS} automatic steps. Read the last output, then tell me how to go on.`);
+    return false;
+  }
+  const start = state.messages.length;
+  const result = `\n$ ${command.text}\n${shorten(command.output)}\n`;
+  const failed = command.state !== "done";
+  const text = failed
+    ? `This command failed (exit code ${command.code ?? "unknown"}):\n${result}\nThe request is: "${lastRequest()}"\n\nFind the cause in the output, ` +
+      "and fix it. If a test fails, first work out whether the program or the test is wrong. Never loosen or remove a correct test to make it pass. " +
+      "Then write the run block for the command again. If the cause is a wrong command and not the files, write only the corrected run block."
+    : `This command worked:\n${result}\nThe request is: "${lastRequest()}"\n\nIf the whole request is done now, answer with one or two sentences ` +
+      "about the result, and write no code and no run block. If a part of it is still missing, do only that part. Don't add things that the request doesn't ask for.";
+  const label = failed ? "The command failed, so I'm fixing the cause" : "The command worked, so I'm checking what is left";
+  if (await askModel(text, { label, remind: failed }) !== "done") return false;
+  const misfits = lastReply().failed ?? [];
+  if (misfits.length) {
+    await askModel(`These changes could not be made:\n${list(misfits)}\n\nSend them again. Copy the FIND lines from the current files above.`,
+      { label: "Some changes didn't fit, so I'm sending them again" });
+  }
+  // Small models like to repeat a command that just worked. If no file changed, it proves nothing new.
+  const wroteFiles = state.messages.slice(start).some((message) => message.files?.length);
+  if (!failed && !wroteFiles) {
+    const reply = lastReply();
+    reply.commands = reply.commands?.filter(({ text: line }) => !command.text.includes(line));
+    if (!reply.text.trim() && !reply.commands?.length) reply.text = "Done.";
     drawChat();
     save();
   }
+  bringDown(start);
+  const reply = lastReply();
+  if (failed && !reply.commands?.length && wroteFiles) {
+    reply.commands = [{ text: command.text }]; // the fix still has to prove itself
+    drawChat();
+    save();
+  }
+  return true;
 }
+
+// ---------- Plans ----------
+
+const activePlan = () => state.messages.findLast((message) => message.plan?.state === "going")?.plan;
+
+async function makePlan(text) {
+  if (!await prepare(text)) return;
+  const message = { role: "assistant", text: "", files: [] };
+  state.messages.push({ role: "user", text }, message);
+  const controller = new AbortController();
+  setRunning(controller);
+  drawChat();
+  $("log").scrollTop = $("log").scrollHeight;
+  status("Planning the steps");
+  const explained = explainWait();
+  try {
+    const response = await fetch("/api/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: text, names: Object.keys(state.files), model: $("model").value || null, think: settings.think }),
+      signal: controller.signal,
+    });
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof answer.detail === "string" ? answer.detail : `The server answered ${response.status}.`);
+    message.plan = { goal: text, steps: answer.steps, state: "draft" };
+    remembered({ mode: "agent" }); // the next message is about this work, not a new plan
+    drawMode();
+    status("Check the plan, then start it");
+  } catch (error) {
+    const stopped = controller.signal.aborted;
+    Object.assign(message, { text: stopped ? "Stopped." : error.message, error: !stopped });
+    status(stopped ? "Stopped" : "There is no plan yet");
+  }
+  explained();
+  setRunning(null);
+  drawChat();
+  $("log").scrollTop = $("log").scrollHeight;
+  save();
+}
+
+function planCard(plan) {
+  const buttons = [];
+  const add = (text, action, main) => buttons.push({ text, action, main });
+  if (plan.state === "draft" && !running) {
+    add("Start", () => startPlan(plan), true);
+    add("Add a step", () => { plan.steps.push({ title: "", detail: "" }); drawChat(); });
+    add("Cancel", () => { plan.state = "dropped"; drawChat(); save(); });
+  } else if (plan.state === "paused" && !running) {
+    add(`Do step ${nextStep(plan) + 1}`, () => startPlan(plan), true);
+    add("Mark it as done and go on", () => { plan.steps[nextStep(plan)].state = "done"; startPlan(plan); });
+  }
+  return drawPlan(plan, buttons, (redraw) => { if (redraw) drawChat(); saveSoon(); });
+}
+
+function drawProgress() {
+  const plan = state.messages.findLast((message) => ["going", "paused"].includes(message.plan?.state))?.plan;
+  $("progress").hidden = !plan;
+  if (!plan) return;
+  const index = nextStep(plan);
+  $("progress").textContent = index < 0 ? "Checking the whole result"
+    : `${plan.state === "paused" ? "Paused at step" : "Step"} ${index + 1} of ${plan.steps.length}: ${plan.steps[index].title}`;
+  $("progress").style.setProperty("--done", `${(100 * (index < 0 ? plan.steps.length : index)) / plan.steps.length}%`);
+}
+
+function pausePlan(why) {
+  const plan = activePlan();
+  if (!plan) return;
+  Object.assign(plan, { state: "paused", why });
+  drawChat();
+  save();
+}
+
+function startPlan(plan) {
+  if (running) return;
+  plan.steps = plan.steps.filter((step) => step.title);
+  if (!plan.steps.length) return;
+  for (const { plan: other } of state.messages) if (other?.state === "going") other.state = "dropped";
+  Object.assign(plan, { state: "going", why: undefined });
+  drawChat();
+  doStep();
+}
+
+async function doStep() {
+  stopJobs(); // a server from an earlier step would run old code and keep its port
+  await refresh();
+  const plan = activePlan();
+  if (!plan || running) return;
+  const index = nextStep(plan);
+  if (index < 0) { await finishPlan(plan); return; }
+  plan.steps[index].state = "working";
+  const start = state.messages.length;
+  const label = `Step ${index + 1} of ${plan.steps.length}: ${plan.steps[index].title}`;
+  const good = await writeAndTest(stepPrompt(plan, index), { label, ask: stepRequest(plan.steps[index]) });
+  if (good) offerCheck(start);
+  bringDown(start);
+  if (good) await advance();
+  else pausePlan(`Step ${index + 1} isn't finished. Read the messages below`);
+}
+
+// Go to the next step when nothing of this one is open.
+async function advance() {
+  const plan = activePlan();
+  if (!plan || running) return;
+  const commands = state.messages.slice(state.messages.findLastIndex((message) => message.ask)).flatMap((message) => message.commands ?? []);
+  if (commands.some((command) => !command.state)) { status("The plan goes on after you run or skip the command"); return; }
+  const last = commands.findLast((command) => command.state !== "skipped");
+  if (state.messages.at(-1).error || ["failed", "stopped"].includes(last?.state)) {
+    pausePlan(last ? "Paused, because the last command didn't work" : "Paused after a problem");
+    return;
+  }
+  plan.steps[nextStep(plan)].state = "done";
+  drawChat();
+  save();
+  await doStep();
+}
+
+async function finishPlan(plan) {
+  // Each step passed its own checks. Now compare the page with the whole goal.
+  const start = state.messages.length;
+  const good = !mainPage(state.files) || needsServer(state.files) || await checkAndRepair(plan.goal);
+  bringDown(start);
+  plan.state = "done";
+  state.messages.push({ role: "assistant", text: good ? `All ${plan.steps.length} steps are done. ${needsServer(state.files)
+    ? "The page needs its server, so I couldn't try it out myself. Start the server, open the page, then tell me what to change."
+    : "Try the result, then tell me what to change."}`
+    : `All ${plan.steps.length} steps are done, but the last check found something. Read the message above.` });
+  status("");
+  drawChat();
+  $("log").scrollTop = $("log").scrollHeight;
+  save();
+}
+
+$("progress").onclick = () => $("log").querySelector(".plan:is(.going, .paused)")?.scrollIntoView({ block: "center" });
 
 // ---------- Layout ----------
 
@@ -713,14 +1041,17 @@ function remembered(changes) {
 }
 
 function drawMode() {
-  $("mode").textContent = settings.mode === "agent" ? "Agent" : "Chat";
+  $("mode").value = settings.mode;
   $("think").ariaPressed = String(settings.think);
 }
 
-$("mode").onclick = () => {
-  remembered({ mode: settings.mode === "agent" ? "chat" : "agent" });
-  drawMode();
-  status(settings.mode === "agent" ? "Agent writes, tests and repairs files" : "Chat only answers, and leaves your files alone");
+$("mode").onchange = () => {
+  remembered({ mode: $("mode").value });
+  status({
+    agent: "Agent writes, tests and repairs files",
+    plan: "Plan splits a big task into steps, and you approve them first",
+    chat: "Chat only answers, and leaves your files alone",
+  }[settings.mode]);
 };
 $("think").onclick = () => {
   remembered({ think: !settings.think });
@@ -829,6 +1160,7 @@ $("model").onchange = () => {
   warmUp();
 };
 $("clear").onclick = async () => {
+  stopJobs();
   await save();
   state = emptyState();
   onDisk = {};

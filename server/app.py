@@ -10,20 +10,25 @@ from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from typing import Literal
+from urllib.parse import urlparse
 
-from .design import BASE_CSS, BASE_NAME, has_page, plan, repair
+from .commands import router as commands_router
+from .commands import run_prompt
+from .design import BASE_CSS, BASE_NAME, has_page, is_static_site, needs_backend, plan, repair
 from .edits import ReplyFiles
+from .planner import make_plan
 from .projects import router as projects_router
 from .providers import DemoProvider, ModelError, choose_provider
 from .review import find_missing
 from .splitter import StreamSplitter
 
 REVIEW_SECONDS = 60
+PLAN_SECONDS = 240
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "60000"))
 
 SYSTEM_PROMPT = """You are a code generator. Reply with one or two sentences of \
@@ -63,7 +68,9 @@ where it helps. Put code in fenced blocks with the language. If you are not sure
 
 # Small models follow what they read last.
 EDIT_REMINDER = """Don't write these files again. Answer with one ```edit block for each file that \
-changes, with <<<<<<< FIND, =======, and >>>>>>> REPLACE. Close each block with ``` before the next."""
+changes, with <<<<<<< FIND, =======, and >>>>>>> REPLACE. Close each block with ``` before the next. \
+Write a new file as a whole."""
+RUN_REMINDER = " If the request needs only a command, answer with only a ```run block."
 
 
 class Message(BaseModel):
@@ -84,6 +91,8 @@ class GenerateRequest(BaseModel):
     mode: Literal["agent", "chat"] = "agent"  # chat only answers, and writes no files
     think: bool = False       # let the model reason first: slower, better for hard problems
     polish: bool = False      # the "Improve design" button: keep to base.css
+    about: str | None = None  # the part of the last message that says what to make now
+    remind: bool = True       # end with a reminder to answer with edit blocks
 
 
 class WarmRequest(BaseModel):
@@ -96,11 +105,18 @@ class ReviewRequest(BaseModel):
     model: str | None = None
 
 
+class PlanRequest(BaseModel):
+    request: str = Field(min_length=1)
+    names: list[str] = []
+    model: str | None = None
+    think: bool = False
+
+
 class ZipRequest(BaseModel):
     files: list[CodeFile] = Field(min_length=1)
 
 
-def build_messages(request, design=""):
+def build_messages(request, design="", commands=""):
     """System prompt, recent history, then the newest request with the current
     files beside it. The oldest messages are dropped first."""
     *history, latest = [message.model_dump() for message in request.messages]
@@ -112,8 +128,8 @@ def build_messages(request, design=""):
         blocks = "\n\n".join(f"````text {f.name}\n{f.content}\n````" for f in files)
         names = ", ".join(f.name for f in files)
         content = f"Current files ({names}):\n\n{blocks}\n\nRequest: {content}"
-        if request.mode == "agent":
-            content += f"\n\n{EDIT_REMINDER}"
+        if request.mode == "agent" and request.remind:
+            content += f"\n\n{EDIT_REMINDER}{RUN_REMINDER if commands else ''}"
     room = MAX_CONTEXT_CHARS - len(content)
     if room < 0:
         raise ModelError(
@@ -127,7 +143,7 @@ def build_messages(request, design=""):
         if room < 0:
             break
         kept.insert(0, message)
-    system = CHAT_PROMPT if request.mode == "chat" else SYSTEM_PROMPT + (EDIT_PROMPT if files else "") + design
+    system = CHAT_PROMPT if request.mode == "chat" else SYSTEM_PROMPT + (EDIT_PROMPT if files else "") + commands + design
     return [{"role": "system", "content": system}, *kept, {"role": "user", "content": content}]
 
 
@@ -142,8 +158,10 @@ async def generate_events(provider, request):
     try:
         files = [file.model_dump() for file in request.files]
         if request.mode == "agent" and request.design and not isinstance(provider, DemoProvider):
-            design, add_base = plan(request.messages[-1].content, files)
-        messages = build_messages(request, design)
+            design, add_base = plan(request.about or request.messages[-1].content, files)
+        # A page of only HTML, CSS and JavaScript is tested in the browser instead.
+        commands = "" if design and is_static_site(files) and not needs_backend(request.messages[-1].content) else run_prompt()
+        messages = build_messages(request, design, commands)
         if add_base:
             yield {"type": "file_start", "lang": "css", "name": BASE_NAME}
             yield {"type": "code", "text": BASE_CSS}
@@ -202,7 +220,24 @@ async def lifespan(app):
     yield
 
 
+class SamePageOnly:
+    """Refuse changes that another website, or a generated page, tries to make through the browser."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] not in ("GET", "HEAD", "OPTIONS"):
+            headers = dict(scope["headers"])
+            origin = headers.get(b"origin", b"").decode()
+            if origin and urlparse(origin).netloc != headers.get(b"host", b"").decode():
+                await JSONResponse({"detail": "Requests from other pages are not allowed."}, 403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(SamePageOnly)
 # Other websites must not be able to reach this server through the browser.
 app.add_middleware(
     TrustedHostMiddleware,
@@ -219,6 +254,12 @@ async def status(request: Request):
         "local": provider.local,
         "models": await provider.models(),
     }
+
+
+@app.get("/api/loaded")
+async def loaded(request: Request):
+    """Lets the page explain a long wait."""
+    return {"loaded": await request.app.state.provider.loaded()}
 
 
 @app.post("/api/warm")
@@ -240,6 +281,23 @@ async def review(body: ReviewRequest, request: Request):
         return {"missing": [], "finished": False}
     except ModelError as error:
         raise HTTPException(502, str(error)) from error
+
+
+@app.post("/api/plan")
+async def plan_steps(body: PlanRequest, request: Request):
+    provider = request.app.state.provider
+    if isinstance(provider, DemoProvider):
+        raise HTTPException(400, "Plans need a real model. Connect Ollama first.")
+    try:
+        making = make_plan(provider, body.model, body.request, body.names, body.think)
+        steps = await asyncio.wait_for(making, PLAN_SECONDS)
+    except asyncio.TimeoutError as error:
+        raise HTTPException(504, "The model took too long to make a plan. Try again, or turn Think off.") from error
+    except ModelError as error:
+        raise HTTPException(502, str(error)) from error
+    if not steps:
+        raise HTTPException(502, "The model didn't answer with a list of steps. Try again, or describe the goal in more detail.")
+    return {"steps": steps}
 
 
 @app.post("/api/zip")
@@ -265,4 +323,5 @@ async def generate(body: GenerateRequest, request: Request):
 
 
 app.include_router(projects_router)
+app.include_router(commands_router)
 app.mount("/", StaticFiles(directory=Path(__file__).parent.parent / "web", html=True))

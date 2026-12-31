@@ -15,7 +15,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 ROOT = Path(os.getenv("PROJECTS_DIR", "~/FastcoderProjects")).expanduser()
-SKIP = {"node_modules", "__pycache__", "venv", "bin", "obj", "dist", "build"}
+SKIP = {"node_modules", "__pycache__", "venv", "bin", "obj", "dist", "build", "target", "coverage", "TestResults"}
+LOCKS = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock", "composer.lock"}
 MAX_FILE = 200_000
 MAX_FILES = 80
 CHAT = ".fastcoder/chat.json"
@@ -71,7 +72,7 @@ def read_files(folder):
         folders[:] = sorted(f for f in folders if not f.startswith(".") and f not in SKIP)
         for file_name in sorted(names):
             path = Path(base) / file_name
-            if file_name.startswith(".") or path.is_symlink():
+            if file_name.startswith(".") or file_name in LOCKS or path.is_symlink():
                 continue
             name = path.relative_to(folder).as_posix()
             if len(files) >= MAX_FILES or path.stat().st_size > MAX_FILE:

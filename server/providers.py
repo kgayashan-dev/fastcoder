@@ -30,6 +30,9 @@ class DemoProvider:
     async def warm(self, model):
         pass
 
+    async def loaded(self):
+        return None
+
     async def stream(self, messages, files, model=None, think=True):
         reply = demo_reply(messages[-1]["content"], files)
         pieces = re.findall(r"\s*\S{1,6}", reply) + ["\n"]
@@ -60,6 +63,17 @@ class OpenAICompatibleProvider:
             names = []
         others = sorted(n for n in names if n != self.model and "embed" not in n)
         return [self.model, *others]
+
+    async def loaded(self):
+        """The models that Ollama has in memory now, or None if this isn't a local Ollama."""
+        if not self.local:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                response = await client.get(f"{self.base_url.removesuffix('/v1')}/api/ps")
+            return [entry["name"] for entry in response.json()["models"]]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
 
     async def warm(self, model):
         """Load a model into memory with a one-token request, so that a speed

@@ -7,6 +7,16 @@ export function mainPage(files) {
   return names.find((name) => name.endsWith("index.html")) ?? names[0];
 }
 
+// A page that gets its data from the project's own backend can't work in the sandbox,
+// and a test there would report errors that aren't real.
+export function needsServer(files) {
+  const entries = Object.entries(files).map(([name, { content }]) => [name, content]);
+  const backend = entries.some(([name, text]) => /\.(py|cs|php|go|rb|java)$|(^|\/)package\.json$/i.test(name)
+    || (/\.[cm]?js$/i.test(name) && /\brequire\(["'](express|http|node:http)["']\)|from ["'](express|http|node:http)["']/.test(text)));
+  const asks = entries.some(([name, text]) => /\.([cm]?js|html?)$/i.test(name) && /\bfetch\s*\(|\baxios\b|XMLHttpRequest/.test(text));
+  return backend && asks;
+}
+
 // files: name -> text. firstScript: optional code that runs before anything else.
 export function buildPage(files, name, firstScript = "") {
   const page = new DOMParser().parseFromString(files[name], "text/html");
