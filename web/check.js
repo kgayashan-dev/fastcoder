@@ -23,11 +23,13 @@ function probe(token) {
   // What a visitor can see, for the check that nothing is missing.
   const takeInventory = () => {
     const items = [];
-    for (const element of document.querySelectorAll("h1, h2, h3, summary, a, button, input, select, textarea, form")) {
+    for (const element of document.querySelectorAll("section, footer, img, h1, h2, h3, summary, a, button, input, select, textarea, form")) {
       if (element.closest(".drawer, dialog, [hidden]")) continue;
       const label = words(element.labels?.[0]?.textContent) || words(element.getAttribute("aria-label")) || words(element.placeholder);
       const tag = element.localName;
-      if (/^h\d$/.test(tag)) items.push(`heading: ${words(element.textContent)}`);
+      if (tag === "section" || tag === "footer") items.push(`section: ${element.id || element.classList[0] || words(element.querySelector("h2")?.textContent)}`);
+      else if (tag === "img") items.push(`photo: ${words(element.alt)}`);
+      else if (/^h\d$/.test(tag)) items.push(`heading: ${words(element.textContent)}`);
       else if (tag === "summary") items.push(`question that opens: ${words(element.textContent)}`);
       else if (tag === "a") items.push(`link: ${words(element.textContent)}`);
       else if (tag === "button") items.push(`button: ${words(element.textContent) || label}`);
@@ -258,6 +260,16 @@ export function missingElements(files, pageName) {
     }
   }
   return problems;
+}
+
+// Photos that the request gives an address for, but that no file uses.
+export function unusedPhotos(request, files) {
+  const everything = Object.values(files).join("\n");
+  return request.split("\n").flatMap((line) => {
+    const address = line.match(/https?:\/\/[^\s"'<>)]+/)?.[0].replace(/[.,;]$/, "");
+    const isPhoto = address && (/picsum|unsplash|pexels|placehold|\.(jpe?g|png|webp|gif|avif|svg)\b/i.test(address));
+    return isPhoto && !everything.includes(address) ? [`This photo from the request is not used: ${line.replace(/^[-*\s]+/, "")}`] : [];
+  });
 }
 
 // Returns { problems, inventory }, or null if the page couldn't be tested.

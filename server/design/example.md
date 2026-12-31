@@ -16,7 +16,7 @@ Reply in exactly this form. This example is for a different business, so copy th
       <a class="logo" href="#top">Harbour Clay</a>
       <nav class="nav"><a href="#shop">Shop</a><a href="#story">Our story</a></nav>
       <div class="row">
-        <button class="btn small outline menu-button" id="menu">Menu</button>
+        <button class="btn small outline menu-button" id="open-menu">Menu</button>
         <button class="btn small" id="open-cart">Cart <span id="count">0</span></button>
       </div>
     </div>
@@ -125,7 +125,7 @@ document.addEventListener("click", (event) => {
   if (less) change(Number(less), -1);
   if (type) { filter = type; drawProducts(); }
 });
-$("menu").onclick = () => document.querySelector(".nav").classList.toggle("open");
+$("open-menu").onclick = () => document.querySelector(".nav").classList.toggle("open");
 $("open-cart").onclick = () => showCart(true);
 $("close-cart").onclick = $("overlay").onclick = () => showCart(false);
 document.addEventListener("keydown", (event) => { if (event.key === "Escape") showCart(false); });

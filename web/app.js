@@ -1,4 +1,4 @@
-import { checkPage } from "./check.js";
+import { checkPage, unusedPhotos } from "./check.js";
 import { checkFor, drawCommand, follow, shorten, updateOutput } from "./commands.js";
 import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
@@ -58,7 +58,23 @@ function button(text, onclick, className = "") {
   return node;
 }
 
-const status = (text) => { $("speed").textContent = text; };
+// Shown below the message box, and beside the moving dots while the agent works.
+function status(text) {
+  $("speed").textContent = text;
+  const beside = document.querySelector(".activity span");
+  if (beside) beside.textContent = text;
+}
+
+// Three waving dots. The message is drawn again many times a second, so each new set
+// of dots starts where the last one was, or they would never get to move.
+function activity() {
+  const node = document.createElement("div");
+  node.className = "activity";
+  node.ariaHidden = "true"; // the status line says the same to screen readers
+  node.style.setProperty("--now", `${-(performance.now() % 1300)}ms`);
+  node.append(...[0, 1, 2].map(() => document.createElement("i")), Object.assign(document.createElement("span"), { textContent: $("speed").textContent }));
+  return node;
+}
 
 // ---------- Project ----------
 
@@ -250,7 +266,7 @@ function drawMessage(message) {
       const live = name === writing && message === state.messages.at(-1);
       const places = message.changes?.[name];
       const link = button(icon("code"), () => openFile(name), `filelink${live ? " writing" : ""}`);
-      link.append(live ? `Writing ${name}` : places ? `${name}, ${places} ${places === 1 ? "place" : "places"} changed` : name);
+      link.append(places ? `${name}, ${places} ${places === 1 ? "place" : "places"} changed` : name);
       links.append(link);
     }
     node.append(links);
@@ -262,7 +278,7 @@ function drawMessage(message) {
   for (const text of notes) {
     node.append(Object.assign(document.createElement("p"), { className: "fixes", textContent: text }));
   }
-  if (!node.childNodes.length) node.append(Object.assign(document.createElement("div"), { className: "waiting" }));
+  if (running && message === state.messages.at(-1) && !isUser && !message.error) node.append(activity());
   return node;
 }
 
@@ -432,7 +448,9 @@ function setRunning(controller) {
   $("send").ariaLabel = running ? "Stop" : "Send";
   $("send").classList.toggle("stop", Boolean(running));
   for (const id of ["clear", "compare", "model", "mode", "think", "attach"]) $(id).disabled = Boolean(running);
+  document.body.classList.toggle("working", Boolean(running));
   drawHistory();
+  drawChat();
 }
 
 function handle(event, reply) {
@@ -671,7 +689,8 @@ async function inspect(request) {
   const tested = await testPage();
   if (!tested) return null;
   const works = !tested.problems.length;
-  if (!works || failed.length || !request) return { problems: tested.problems, failed, works, sure: true, page: true };
+  if (request) tested.problems.push(...unusedPhotos(request, fileTexts()));
+  if (tested.problems.length || failed.length || !request) return { problems: tested.problems, failed, works, sure: true, page: true };
   const { missing, sure } = await findMissing(request, tested.inventory);
   return { problems: missing, failed, works, sure, page: true };
 }

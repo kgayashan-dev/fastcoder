@@ -14,6 +14,46 @@ from .repair import BASE_CSS, repair  # noqa: F401 (used by server/app.py)
 BASE_NAME = "base.css"
 EXAMPLE = "\n\n" + (Path(__file__).parent / "example.md").read_text(encoding="utf-8")
 
+SELLS = re.compile(r"\b(shop|store|cart|basket|checkout|buy|orders?|ordering|e-?commerce|sell|sells|selling)\b", re.I)
+PHOTOS = re.compile(r"\b(photos?|pictures?|images?|photography)\b|https?://\S+", re.I)
+
+PHOTO_GUIDE = """
+
+This page has real photos:
+- Put each one in <div class="photo"><img src="..." alt="what it shows"></div>.
+- If the request gives addresses, copy each address in full, exactly where it belongs. For a list, give \
+every item its own `image` field with the full address. Never build an address from the item's id.
+- If it gives none, use sample photos: https://picsum.photos/seed/WORD/800/600, with a different WORD for each."""
+
+
+def between(text, start, end, new=""):
+    """Replace the part from start up to end. end stays."""
+    head, found, rest = text.partition(start)
+    middle, closed, tail = rest.partition(end)
+    if not found or not closed:
+        raise ValueError(f"example.md has changed near {start!r}")
+    return head + new + end + tail
+
+
+def example_for(text):
+    """The worked example, with photos and a cart only if the request needs them. A small
+    model copies everything in an example, so it must not have parts that nobody asked for."""
+    example = EXAMPLE
+    if PHOTOS.search(text):
+        example = re.sub(r'<div class="photo" style="[^"$]*"></div>',
+                         '<div class="photo"><img src="https://picsum.photos/seed/pottery/1200/800" alt="Blue plates on a shelf"></div>', example)
+        example = re.sub(r'(name: "([^"]+)".*?), c1: "[^"]+", c2: "[^"]+"',
+                         lambda m: f'{m[1]}, image: "https://picsum.photos/seed/{m[2].lower().replace(" ", "-")}/800/600"', example)
+        example = re.sub(r'<div class="photo" style="--c1:\$\{[^"]*"></div>', '<div class="photo"><img src="${p.image}" alt="${p.name}"></div>', example)
+    if not SELLS.search(text):
+        example = re.sub(r'\n[^\n]*(id="open-cart"|data-add="\$\{p\.id\}">Add|const cart = |\$\("open-cart"\)|\$\("close-cart"\)|showCart\(false\); \}\)|if \(add\)|if \(less\))[^\n]*', "", example)
+        example = between(example, '  <div class="overlay"', '  <script src=')
+        example = between(example, "function drawCart()", 'document.addEventListener("click"')
+        example = example.replace("\ndrawCart();", "").replace("const { add, less, type }", "const { type }")
+        example = example.replace("Shop tableware", "See the tableware").replace(">Shop<", ">Tableware<").replace("#shop", "#tableware").replace('id="shop"', 'id="tableware"')
+    return example
+
+
 WEB = re.compile(r"\b(html|css|web ?(site|page|app)s?|landing|home ?page|portfolio|online (store|shop)|storefront)\b", re.I)
 OTHER_STACK = re.compile(r"\b(python|java|c#|php|ruby|django|flask|react|next\.?js|vue|angular|svelte|tailwind|bootstrap)\b", re.I)
 
@@ -30,6 +70,7 @@ more than two fonts.
 - Never link to image files that don't exist. Use <div class="photo" style="--c1:#..;--c2:#..">.
 - Every button and link must work. Style hover and keyboard focus."""
 
+PHOTO_RULE = next(line for line in DESIGN_GUIDE.splitlines() if 'class="photo"' in line) + "\n"
 PLAIN_GUIDE = "\n".join(line for line in DESIGN_GUIDE.splitlines() if 'class="photo"' not in line)
 BACKEND_FILE = re.compile(r"\.(py|cs|php|rb|go|java)$|(^|/)(package\.json|server\.[cm]?js)$", re.I)
 LOOKS = re.compile(r"\b(page|html|front-?end|design|colou?rs?|style|layout|button|table|form|phone|mobile)\b", re.I)
@@ -91,4 +132,6 @@ def plan(text, files):
     guide = DESIGN_GUIDE + (BASE_GUIDE if has_base or add_base else "")
     # A worked example helps a small model more than rules do. Later requests have
     # the page itself to follow.
-    return guide + ("" if has_page(files) else EXAMPLE), add_base
+    if PHOTOS.search(text):
+        guide = guide.replace(PHOTO_RULE, "") + PHOTO_GUIDE
+    return guide + ("" if has_page(files) else example_for(text)), add_base

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from server import providers
 from server.app import GenerateRequest, app, build_messages, generate_events
-from server.design import BASE_CSS, EXAMPLE, plan
+from server.design import BASE_CSS, EXAMPLE, example_for, plan
 from server.design.repair import contrast, repair, theme_of
 from server import commands, planner, projects
 from server.commands import run_events
@@ -732,3 +732,15 @@ def test_json_bodies_are_read_from_the_body():
     late = "import os\n\ndef f():\n    return os, json\n\nimport re\n"
     [(_, fixed, _)] = repair_python({"a.py": late}, {"a.py": late})
     assert fixed.startswith("import json\nimport os\n")
+
+
+def test_the_example_has_only_what_the_request_needs():
+    shop, cafe = example_for("An online shop"), example_for("A website for a cafe with photos")
+    assert shop == EXAMPLE and "open-cart" in shop
+    for word in ("cart", "Cart", "drawer", "data-add", "c1", "undefined"):
+        assert word not in cafe, word
+    assert cafe.count("picsum.photos") == 1 + cafe.count("{ id: ") and "${p.image}" in cafe
+    assert "cart" in example_for("A shop with pictures") and "--c1" not in example_for("A shop with pictures")
+    guide, _ = plan("A website for a cafe with photos", [])
+    assert "Never build an address" in guide and "Never link to image files" not in guide
+    assert "Never build an address" not in plan("A website for a cafe", [])[0]
