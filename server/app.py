@@ -57,6 +57,10 @@ Rules for edit blocks:
 - Change every file that the request needs. A new button in the HTML also needs its code.
 Write a file as a whole only if it is new, or if most of it changes."""
 
+CHAT_PROMPT = """You are Fastcoder, a helpful assistant and software engineer. Answer the \
+question directly, in the language that the user writes in. Use short paragraphs, and Markdown \
+where it helps. Put code in fenced blocks with the language. If you are not sure, say so."""
+
 # Small models follow what they read last.
 EDIT_REMINDER = """Don't write these files again. Answer with one ```edit block for each file that \
 changes, with <<<<<<< FIND, =======, and >>>>>>> REPLACE. Close each block with ``` before the next."""
@@ -77,6 +81,8 @@ class GenerateRequest(BaseModel):
     files: list[CodeFile] = []
     model: str | None = None  # None means the default model
     design: bool = True       # add design help to web page requests
+    mode: Literal["agent", "chat"] = "agent"  # chat only answers, and writes no files
+    think: bool = False       # let the model reason first: slower, better for hard problems
     polish: bool = False      # the "Improve design" button: keep to base.css
 
 
@@ -105,7 +111,9 @@ def build_messages(request, design=""):
     if files:
         blocks = "\n\n".join(f"````text {f.name}\n{f.content}\n````" for f in files)
         names = ", ".join(f.name for f in files)
-        content = f"Current files ({names}):\n\n{blocks}\n\nRequest: {content}\n\n{EDIT_REMINDER}"
+        content = f"Current files ({names}):\n\n{blocks}\n\nRequest: {content}"
+        if request.mode == "agent":
+            content += f"\n\n{EDIT_REMINDER}"
     room = MAX_CONTEXT_CHARS - len(content)
     if room < 0:
         raise ModelError(
@@ -119,7 +127,8 @@ def build_messages(request, design=""):
         if room < 0:
             break
         kept.insert(0, message)
-    return [{"role": "system", "content": SYSTEM_PROMPT + (EDIT_PROMPT if files else "") + design}, *kept, {"role": "user", "content": content}]
+    system = CHAT_PROMPT if request.mode == "chat" else SYSTEM_PROMPT + (EDIT_PROMPT if files else "") + design
+    return [{"role": "system", "content": system}, *kept, {"role": "user", "content": content}]
 
 
 async def generate_events(provider, request):
@@ -132,14 +141,14 @@ async def generate_events(provider, request):
     end = {"finish": "interrupted", "tokens": None}
     try:
         files = [file.model_dump() for file in request.files]
-        if request.design and not isinstance(provider, DemoProvider):
+        if request.mode == "agent" and request.design and not isinstance(provider, DemoProvider):
             design, add_base = plan(request.messages[-1].content, files)
         messages = build_messages(request, design)
         if add_base:
             yield {"type": "file_start", "lang": "css", "name": BASE_NAME}
             yield {"type": "code", "text": BASE_CSS}
             yield {"type": "file_end"}
-        async for item in provider.stream(messages, files, request.model):
+        async for item in provider.stream(messages, files, request.model, request.think):
             if "finish" in item:
                 end = item
                 continue
@@ -149,6 +158,9 @@ async def generate_events(provider, request):
                 if not thinking:
                     yield {"type": "thinking"}
                 thinking = True
+                continue
+            if request.mode == "chat":
+                yield {"type": "chat", "text": item["text"]}
                 continue
             for event in splitter.feed(item["text"]):
                 yield event
@@ -204,6 +216,7 @@ async def status(request: Request):
     return {
         "provider": provider.name,
         "model": provider.model,
+        "local": provider.local,
         "models": await provider.models(),
     }
 

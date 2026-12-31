@@ -8,6 +8,7 @@ to stay inside the project.
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -83,11 +84,18 @@ def read_files(folder):
     return files, left_out
 
 
+def last_used(folder):
+    """Seconds since 1970. The chat is saved after every message."""
+    chat = folder / CHAT
+    return (chat if chat.exists() else folder).stat().st_mtime
+
+
 @router.get("")
 def list_projects():
     folders = [f for f in ROOT.iterdir() if f.is_dir() and not f.name.startswith(".")] if ROOT.is_dir() else []
-    folders.sort(key=lambda f: f.stat().st_mtime, reverse=True)
-    return {"root": str(ROOT), "projects": [f.name for f in folders]}
+    projects = [{"name": f.name, "modified": last_used(f)} for f in folders]
+    projects.sort(key=lambda project: project["modified"], reverse=True)
+    return {"root": str(ROOT), "projects": projects}
 
 
 @router.post("")
@@ -129,3 +137,24 @@ def save_project(project: str, changes: Changes):
     if changes.chat is not None:
         write(folder / CHAT, json.dumps(changes.chat, ensure_ascii=False))
     return {"saved": len(paths)}
+
+
+@router.patch("/{project}")
+def rename_project(project: str, body: NewProject):
+    folder = folder_of(project)
+    name = body.name.strip()
+    target = folder_of(name, must_exist=False)
+    if target.exists() and not target.samefile(folder):
+        raise HTTPException(409, f"There is already a project called {name}.")
+    folder.rename(target)
+    return {"name": name}
+
+
+@router.delete("/{project}")
+def remove_project(project: str):
+    """Move the folder aside. Nothing is erased, so a mistake can be undone by hand."""
+    folder = folder_of(project)
+    target = ROOT / ".removed" / f"{project} {time.strftime('%Y-%m-%d %H.%M.%S')}"
+    target.parent.mkdir(exist_ok=True)
+    folder.rename(target)
+    return {"moved_to": str(target)}

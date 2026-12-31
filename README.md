@@ -1,6 +1,7 @@
 # Fastcoder
 
-A code generator with a chat panel on the left and a live code panel on the right.
+A private AI engineer: chats on the left, the conversation in the middle,
+and a live code panel that opens on the right when there are files.
 It works with any open model, and includes the scripts to train your own.
 
 ## Start it
@@ -25,6 +26,19 @@ the environment variable `OLLAMA_CONTEXT_LENGTH=16384` before you start Ollama.
 
 Pull a second model to choose between them at the top of the chat panel. Cloud models are
 listed too, but they are never the default, because they can cost money.
+
+### The controls
+
+- **Agent / Chat** below the message box: Agent writes, tests and repairs files. Chat only
+  answers.
+- **Think** lets the model reason before it answers. That is much slower, so it is off at
+  first. The agent turns it on by itself when a quick repair didn't work.
+- **Auto model** uses the default model. The badge at the top right says whether the chosen
+  model runs on this computer (Local) or over the internet (Cloud).
+- **The paper clip** adds text and code files to the project. You can also drop them in.
+- **The dots** beside a chat rename or remove it. Removed folders move to `.removed` in the
+  projects folder.
+- **Settings** has the page tests, the model comparison and the projects folder.
 
 ### Projects are folders
 

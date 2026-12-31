@@ -14,6 +14,8 @@ async function call(path, method = "GET", body) {
 export const listProjects = () => call("");
 export const createProject = (name) => call("", "POST", { name });
 export const readProject = (name) => call(`/${encodeURIComponent(name)}`);
+export const renameProject = (name, to) => call(`/${encodeURIComponent(name)}`, "PATCH", { name: to });
+export const removeProject = (name) => call(`/${encodeURIComponent(name)}`, "DELETE");
 export const saveChanges = (name, changes) => call(`/${encodeURIComponent(name)}`, "PUT", changes);
 
 // "Build a shop for "Nilam Batik"..." -> "Nilam Batik". Without a quoted name, the first words.

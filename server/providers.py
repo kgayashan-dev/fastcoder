@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+from urllib.parse import urlparse
 
 import httpx
 
@@ -20,6 +21,7 @@ class ModelError(Exception):
 
 class DemoProvider:
     name = "demo"
+    local = True
     model = "scripted replies"
 
     async def models(self):
@@ -45,6 +47,7 @@ class OpenAICompatibleProvider:
     def __init__(self, base_url, model, api_key=""):
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.local = urlparse(self.base_url).hostname in ("localhost", "127.0.0.1", "::1")
         self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
     async def models(self):
@@ -91,6 +94,11 @@ class OpenAICompatibleProvider:
             async with httpx.AsyncClient(timeout=timeout) as client, client.stream(
                 "POST", f"{self.base_url}/chat/completions", json=body, headers=self.headers
             ) as response:
+                if response.status_code == 400 and not think:
+                    # Not every server knows the setting that turns thinking off.
+                    async for item in self.stream(messages, files, model):
+                        yield item
+                    return
                 if response.status_code != 200:
                     detail = (await response.aread()).decode(errors="replace")[:300]
                     raise ModelError(f"The model server answered {response.status_code}: {detail}")

@@ -412,3 +412,60 @@ def test_unclosed_block_before_the_next_file():
     assert files == {"index.html": "<p>\n", "app.js": "let x;\n"}
     _, files, _ = run(["```markdown a.md\ntext\n```python b.py\nx\n```\n"])
     assert "b.py" not in files
+
+
+def test_rename_and_remove_keep_the_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEMO", "1")
+    monkeypatch.setattr(projects, "ROOT", tmp_path)
+    with TestClient(app) as client:
+        for name in ("A", "B"):
+            client.post("/api/projects", json={"name": name})
+        client.put("/api/projects/A", json={"files": [{"name": "x.py", "content": "1"}], "chat": []})
+        assert client.patch("/api/projects/A", json={"name": "B"}).status_code == 409
+        assert client.patch("/api/projects/A", json={"name": "../C"}).status_code == 400
+        assert client.patch("/api/projects/A", json={"name": "C"}).json() == {"name": "C"}
+        assert [p["name"] for p in client.get("/api/projects").json()["projects"]].count("C") == 1
+        moved = client.delete("/api/projects/C").json()["moved_to"]
+        assert [p["name"] for p in client.get("/api/projects").json()["projects"]] == ["B"]
+    assert (projects.Path(moved) / "x.py").read_text() == "1"
+
+
+def test_chat_mode_only_answers(monkeypatch):
+    sent = []
+
+    def handler(req):
+        sent.append(json.loads(req.content)["messages"])
+        chunk = {"choices": [{"delta": {"content": "Use this:\n```js a.js\nlet x;\n```\n"}, "finish_reason": "stop"}]}
+        return httpx.Response(200, text="data: " + json.dumps(chunk) + "\n\n")
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient",
+                        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+
+    async def go():
+        body = request(mode="chat", files=[{"name": "index.html", "content": "<p>"}])
+        return [e async for e in generate_events(OpenAICompatibleProvider("http://model/v1", "m"), body)]
+
+    events = asyncio.run(go())
+    assert [e["type"] for e in events] == ["chat", "done"] and "```js" in events[0]["text"]
+    assert "Fastcoder" in sent[0][0]["content"] and "FIND" not in str(sent) and "index.html" in sent[0][-1]["content"]
+
+
+def test_thinking_is_off_unless_asked_and_has_a_fallback(monkeypatch):
+    sent = []
+
+    def handler(req):
+        body = json.loads(req.content)
+        sent.append(body.get("reasoning_effort"))
+        if body.get("reasoning_effort"):
+            return httpx.Response(400, text="unknown setting")
+        return httpx.Response(200, text='data: {"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}\n\n')
+
+    monkeypatch.setattr(providers.httpx, "AsyncClient",
+                        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+
+    async def go(think):
+        provider = OpenAICompatibleProvider("http://model/v1", "m")
+        return [e["type"] async for e in generate_events(provider, request(mode="chat", think=think))]
+
+    assert asyncio.run(go(False)) == ["chat", "done"] and sent == ["none", None]
+    assert asyncio.run(go(True)) == ["chat", "done"] and sent[2:] == [None]

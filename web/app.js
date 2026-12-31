@@ -1,21 +1,24 @@
 import { checkPage } from "./check.js";
 import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
+import { renderMarkdown } from "./markdown.js";
 import { buildPage, mainPage } from "./page.js";
-import { createProject, listProjects, projectName, readProject, saveChanges } from "./projects.js";
+import { createProject, listProjects, projectName, readProject, removeProject, renameProject, saveChanges } from "./projects.js";
 import { streamReply } from "./stream.js";
 
 const $ = (id) => document.getElementById(id);
 const OLD_STORE = "fastcoder-session"; // work from before projects were folders
 const PROJECT_STORE = "fastcoder-project";
+const APP_TITLE = "Fastcoder AI Engineer";
 const MODEL_STORE = "fastcoder-model";
+const SETTINGS_STORE = "fastcoder-settings"; // think, mode, autoTest, sidebar
 const IMPROVE = "Improve this page. Rewrite index.html only: make the headline shorter and more specific, " +
   "replace general phrases with concrete details, and use hero, split, photo and dark so that no two sections " +
   "next to each other look alike. Keep every id, every script and every feature. " +
   "Change style.css only if the colours don't suit the subject.";
 const FIX_ROUNDS = 3;
 const STARTERS = [
-  "Build a focus timer as a web page",
+  "Build a website for a small coffee shop",
   "Write a Python script that totals a CSV column by group",
 ];
 
@@ -29,7 +32,28 @@ let writing = null;      // name of the file being written now
 let previewing = false;
 let demo = false;
 let models = [];
+let server = null;       // the last answer of /api/status, or null if it is away
+let projects = [];       // {name, modified}, newest first
+let attached = [];       // {name, content} to add with the next message
+let settings = { think: false, mode: "agent", autoTest: true, sidebar: true };
 let paintQueued = false;
+let thinkingSince = 0;   // 0 when the model is not thinking
+
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+function button(text, onclick, className = "") {
+  const node = Object.assign(document.createElement("button"), { type: "button", className, onclick });
+  node.append(text);
+  return node;
+}
+
+const status = (text) => { $("speed").textContent = text; };
 
 // ---------- Project ----------
 
@@ -52,7 +76,7 @@ function save() {
       onDisk = texts;
       chatOnDisk = chat;
     } catch (error) {
-      $("speed").textContent = `Not saved to the folder: ${error.message}`;
+      status(`Not saved to the folder: ${error.message}`);
     }
   });
   return saving;
@@ -79,11 +103,12 @@ async function openProject(name) {
   chatOnDisk = JSON.stringify(state.messages);
   remember(name);
   setPreview(false);
-  $("speed").textContent = project.left_out.length ? `Left out ${project.left_out.length} large or binary files` : `Saved in ${project.path}`;
+  status(project.left_out.length ? `Left out ${project.left_out.length} large or binary files` : "");
   await drawProjects();
   drawChat();
   drawCode();
   $("log").scrollTop = $("log").scrollHeight;
+  showCode(Boolean(state.active) && !narrow());
 }
 
 const fileNames = (files) => Object.fromEntries(Object.keys(files).map((name) => [name, ""]));
@@ -123,14 +148,68 @@ async function startProject(request) {
   await drawProjects();
 }
 
+// "Today", "Yesterday" and so on, for the headings of the list.
+function dayOf(seconds) {
+  const midnight = new Date().setHours(0, 0, 0, 0);
+  const days = Math.ceil((midnight - seconds * 1000) / 86_400_000);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return days <= 7 ? "Previous 7 days" : "Earlier";
+}
+
 async function drawProjects() {
-  const select = $("project");
-  let projects = [];
-  try { ({ projects } = await listProjects()); } catch { /* the server is away */ }
-  const options = projects.map((name) => new Option(name));
-  if (!state.project) options.unshift(new Option("New project", ""));
-  select.replaceChildren(...options);
-  select.value = state.project ?? "";
+  try {
+    const answer = await listProjects();
+    projects = answer.projects;
+    $("root").textContent = answer.root;
+  } catch { /* the server is away, so keep the list that is there */ }
+  drawHistory();
+}
+
+function drawHistory() {
+  const search = $("find").value.trim().toLowerCase();
+  const found = projects.filter(({ name }) => name.toLowerCase().includes(search));
+  const nodes = [];
+  let day = null;
+  for (const { name, modified } of found) {
+    if (dayOf(modified) !== day) {
+      day = dayOf(modified);
+      nodes.push(Object.assign(document.createElement("h3"), { textContent: day }));
+    }
+    const row = document.createElement("div");
+    row.className = `chatlink${name === state.project ? " current" : ""}`;
+    const open = button(name, () => switchTo(name));
+    open.disabled = Boolean(running);
+    if (name === state.project) open.ariaCurrent = "true";
+    const more = button(icon("more"), () => openMenu(name, more), "icon");
+    more.ariaLabel = `Options for ${name}`;
+    more.disabled = Boolean(running);
+    row.append(open, more);
+    nodes.push(row);
+  }
+  if (!found.length) nodes.push(Object.assign(document.createElement("p"), { textContent: search ? "Nothing found" : "Your chats appear here." }));
+  $("history").replaceChildren(...nodes);
+  $("title").textContent = state.project ?? APP_TITLE;
+}
+
+async function switchTo(name) {
+  if (running) return;
+  if (narrow()) showSidebar(false);
+  try {
+    await openProject(name);
+  } catch (error) {
+    status(error.message);
+    await drawProjects();
+  }
+}
+
+let menuFor = null;
+function openMenu(name, anchor) {
+  menuFor = name;
+  $("menu").showPopover();
+  const box = anchor.getBoundingClientRect();
+  $("menu").style.left = `${Math.min(box.left, innerWidth - 150)}px`;
+  $("menu").style.top = `${Math.min(box.bottom + 4, innerHeight - 90)}px`;
 }
 
 // Work from earlier versions is only in this browser. Move it to a folder, once.
@@ -148,61 +227,35 @@ async function moveOldWork() {
 
 function drawMessage(message) {
   const node = document.createElement("div");
-  node.className = `message ${message.role}${message.error ? " error" : ""}`;
-  (message.label ?? message.text).trim().replace(/\n{3,}/g, "\n\n").split(/(`[^`\n]+`)/).forEach((part, index) => {
-    if (index % 2) {
-      const code = document.createElement("code");
-      code.textContent = part.slice(1, -1);
-      node.append(code);
-    } else {
-      node.append(part);
+  const isUser = message.role === "user";
+  node.className = `message ${message.role}${message.error ? " error" : ""}${message.label ? " auto" : ""}`;
+  if (isUser || message.error) node.append(message.label ?? message.text);
+  else node.append(...renderMarkdown(message.text.trim()));
+  if (message.files?.length) {
+    const links = document.createElement("div");
+    links.className = "filelinks";
+    for (const name of message.files) {
+      const live = name === writing && message === state.messages.at(-1);
+      const places = message.changes?.[name];
+      const link = button(icon("code"), () => openFile(name), `filelink${live ? " writing" : ""}`);
+      link.append(live ? `Writing ${name}` : places ? `${name}, ${places} ${places === 1 ? "place" : "places"} changed` : name);
+      links.append(link);
     }
-  });
-  for (const name of message.files ?? []) {
-    const link = document.createElement("button");
-    link.type = "button";
-    link.className = "filelink";
-    const places = message.changes?.[name];
-    const what = places ? `Open ${name}, ${places} ${places === 1 ? "place" : "places"} changed` : `Open ${name}`;
-    link.textContent = name === writing && message === state.messages.at(-1) ? `Writing ${name}` : what;
-    link.onclick = () => openFile(name);
-    node.append(link);
+    node.append(links);
   }
-  if (message.fixes?.length) {
-    const note = document.createElement("p");
-    note.className = "fixes";
-    note.textContent = `Fixed automatically\n${message.fixes.join("\n")}`;
-    node.append(note);
+  const notes = [message.fixes?.length && `Fixed automatically\n${message.fixes.join("\n")}`, message.check].filter(Boolean);
+  for (const text of notes) {
+    node.append(Object.assign(document.createElement("p"), { className: "fixes", textContent: text }));
   }
-  if (message.check) {
-    const note = document.createElement("p");
-    note.className = "fixes";
-    note.textContent = message.check;
-    node.append(note);
-  }
-  if (!node.childNodes.length) node.textContent = "Waiting for the first word";
+  if (!node.childNodes.length) node.append(Object.assign(document.createElement("div"), { className: "waiting" }));
   return node;
 }
 
 function drawChat() {
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-  if (state.messages.length) {
-    log.replaceChildren(...state.messages.map(drawMessage));
-  } else {
-    const box = document.createElement("div");
-    box.className = "starters";
-    const intro = document.createElement("p");
-    intro.textContent = "Say what the code should do. For example:";
-    box.append(intro, ...STARTERS.map((text) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = text;
-      button.onclick = () => generate(text);
-      return button;
-    }));
-    log.replaceChildren(box);
-  }
+  document.body.classList.toggle("fresh", !state.messages.length);
+  log.replaceChildren(...state.messages.map(drawMessage));
   if (atBottom) log.scrollTop = log.scrollHeight;
 }
 
@@ -241,7 +294,7 @@ function openFile(name) {
   setPreview(false);
   drawCode();
   if (name !== writing) $("source").scrollTop = 0;
-  show("code");
+  showCode(true);
 }
 
 function drawTabs() {
@@ -260,6 +313,8 @@ function drawTabs() {
 function drawCode() {
   const file = state.files[state.active];
   $("empty").hidden = Boolean(file);
+  $("show-code").hidden = !file || document.body.classList.contains("with-code");
+  if (!file) showCode(false);
   $("editor").hidden = !file || previewing;
   $("frame").hidden = !file || !previewing;
   $("copy").disabled = $("download").disabled = !file;
@@ -337,22 +392,25 @@ function countPiece(length) {
 
 function setRunning(controller) {
   running = controller;
-  $("send").textContent = running ? "Stop" : "Generate";
+  $("send").replaceChildren(icon(running ? "stop" : "send"));
+  $("send").ariaLabel = running ? "Stop" : "Send";
   $("send").classList.toggle("stop", Boolean(running));
-  $("clear").disabled = $("compare").disabled = $("project").disabled = Boolean(running);
-  $("model").disabled = Boolean(running) || models.length < 2;
+  for (const id of ["clear", "compare", "model", "mode", "think", "attach"]) $(id).disabled = Boolean(running);
+  drawHistory();
 }
 
 function handle(event, reply) {
   switch (event.type) {
     case "thinking":
-      $("speed").textContent = "Thinking";
+      thinkingSince = performance.now();
       break;
     case "chat":
+      if (thinkingSince) { thinkingSince = 0; status("Writing"); }
       countPiece(event.text.length);
       reply.text += event.text;
       break;
     case "file_start":
+      thinkingSince = 0;
       // One reply is one step for Undo, even if it changes the file several times.
       if (reply.files.includes(event.name) && state.files[event.name]) state.files[event.name].content = "";
       else replaceFile(event.name, "");
@@ -360,7 +418,7 @@ function handle(event, reply) {
       writing = state.active = event.name;
       setPreview(false);
       drawCode();
-      show("code");
+      if (!narrow()) showCode(true); // on a phone it would hide the chat
       break;
     case "code":
       countPiece(event.text.length);
@@ -390,7 +448,7 @@ function handle(event, reply) {
     case "error":
       state.messages.push({ role: "assistant", text: event.message, error: true });
       drawChat();
-      $("speed").textContent = "Stopped by an error";
+      status("Stopped by an error");
       break;
     case "done":
       if (event.finish === "length") {
@@ -405,16 +463,19 @@ function handle(event, reply) {
 }
 
 // Ask the model once. Returns "done", "partial", "stopped" or "failed".
-async function askModel(text, { polish = false, label } = {}) {
+async function askModel(text, { polish = false, label, mode = "agent", think = settings.think } = {}) {
   let outcome = "failed";
   if (!state.project) {
     try {
       await startProject(text);
     } catch (error) {
-      $("speed").textContent = `Couldn't make a project folder: ${error.message}`;
+      status(`Couldn't make a project folder: ${error.message}`);
       return outcome;
     }
   }
+  for (const { name, content } of attached) replaceFile(name, content);
+  attached = [];
+  drawAttached();
   // Errors are only for the person. The code itself is sent below, as the current files.
   const history = state.messages
     .filter((message) => !message.error && (message.text || message.files?.length))
@@ -427,19 +488,25 @@ async function askModel(text, { polish = false, label } = {}) {
   const body = {
     messages: [...history, { role: "user", content: text }],
     files: currentFiles(),
-    model: demo ? null : $("model").value,
+    model: $("model").value || null, // empty means the default model
+    mode,
+    think,
     polish,
   };
   setRunning(new AbortController());
   Object.assign(trace, { buckets: [], started: performance.now() });
-  const ticker = setInterval(drawTrace, 100);
-  $("speed").textContent = "Reading the request";
+  thinkingSince = 0;
+  const ticker = setInterval(() => {
+    drawTrace();
+    if (thinkingSince) status(`Thinking, ${Math.round((performance.now() - thinkingSince) / 1000)} s`);
+  }, 100);
+  status("Reading the request");
   drawChat();
   $("log").scrollTop = $("log").scrollHeight;
   drawCode();
   try {
     for await (const event of streamReply(body, running.signal)) {
-      if (event.type === "file_start") $("speed").textContent = `Writing ${event.name}`;
+      if (event.type === "file_start") status(`Writing ${event.name}`);
       handle(event, reply);
       if (event.type === "done") outcome = ["length", "interrupted"].includes(event.finish) ? "partial" : "done";
       if (event.type !== "error") queuePaint();
@@ -448,7 +515,7 @@ async function askModel(text, { polish = false, label } = {}) {
     if (error.name === "AbortError") {
       outcome = "stopped";
       reply.text += writing ? `\n\nStopped. ${writing} is incomplete.` : "\n\nStopped.";
-      $("speed").textContent = "Stopped";
+      status("Stopped");
     } else {
       handle({ type: "error", message: `${error.message} Check that the Fastcoder server is running, then try again.` }, reply);
     }
@@ -472,12 +539,12 @@ async function askModel(text, { polish = false, label } = {}) {
 async function testPage() {
   const controller = new AbortController();
   setRunning(controller);
-  $("speed").textContent = "Testing the page";
+  status("Testing the page");
   try {
     return await checkPage(fileTexts(), controller.signal);
   } finally {
     setRunning(null);
-    $("speed").textContent = controller.signal.aborted ? "Stopped" : "Tested the page";
+    status(controller.signal.aborted ? "Stopped" : "Tested the page");
     drawCode();
   }
 }
@@ -501,13 +568,13 @@ function restore(files) {
 async function findMissing(request, inventory) {
   const controller = new AbortController();
   setRunning(controller);
-  $("speed").textContent = "Checking that nothing is missing";
+  status("Checking that nothing is missing");
   const unsure = { missing: [], sure: false }; // the page works, so a failed review only means less is known
   try {
     const response = await fetch("/api/review", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ request, inventory, model: $("model").value }),
+      body: JSON.stringify({ request, inventory, model: $("model").value || null }),
       signal: controller.signal,
     });
     if (!response.ok) return unsure;
@@ -517,7 +584,7 @@ async function findMissing(request, inventory) {
     return unsure;
   } finally {
     setRunning(null);
-    $("speed").textContent = controller.signal.aborted ? "Stopped" : "Checked the page";
+    status(controller.signal.aborted ? "Stopped" : "Checked the page");
     drawCode();
   }
 }
@@ -527,7 +594,7 @@ const lastReply = () => state.messages.findLast((message) => message.role === "a
 // Look at the last reply: which edits didn't fit, what fails on the page, what is missing.
 async function inspect(request) {
   const failed = lastReply().failed ?? [];
-  if (!mainPage(state.files)) return { problems: [], failed, works: true, sure: true, page: false };
+  if (!mainPage(state.files) || !settings.autoTest) return { problems: [], failed, works: true, sure: true, page: false };
   const tested = await testPage();
   if (!tested) return null;
   const works = !tested.problems.length;
@@ -551,6 +618,7 @@ async function generate(text, polish = false) {
   text = text.trim();
   if (!text || running) return;
   await refresh();
+  if (settings.mode === "chat" && !polish) { await askModel(text, { mode: "chat" }); return; }
   const isChange = Object.keys(state.files).length > 0 && !text.endsWith("?");
   if (await askModel(text, { polish }) !== "done" || demo) return;
   if (isChange && !lastReply().files?.length && !lastReply().failed?.length) {
@@ -572,7 +640,8 @@ async function generate(text, polish = false) {
       `I checked the result of this request: "${text}"\n\nI found these problems:\n${list(todo)}\n\nFix them all, so that ` +
       "the request is fully done. Use edit blocks, and copy the FIND lines from the current files above, because they may " +
       "have changed. The ids in the HTML and in the JavaScript must match. Keep every other feature and the design.",
-      { label: `Automatic fix, try ${round} of ${FIX_ROUNDS}` },
+      // Quick first. If that didn't work, take the time to think.
+      { label: `Automatic fix, try ${round} of ${FIX_ROUNDS}`, think: settings.think || round > 1 },
     );
     if (outcome !== "done") {
       restore(saved);
@@ -605,30 +674,98 @@ async function generate(text, polish = false) {
 
 // ---------- Layout ----------
 
-function show(view) {
-  document.body.dataset.view = view;
-  for (const button of document.querySelectorAll("[data-show]")) {
-    button.ariaPressed = String(button.dataset.show === view);
-  }
+const narrow = () => matchMedia("(max-width: 1100px)").matches;
+
+function showSidebar(open) {
+  document.body.classList.toggle("no-sidebar", !open);
+  if (!narrow()) remembered({ sidebar: open });
+}
+
+function showCode(open) {
+  document.body.classList.toggle("with-code", open);
+  $("show-code").hidden = open || !state.files[state.active];
 }
 
 function resize(width) {
-  const value = Math.round(Math.min(720, Math.max(280, Math.min(width, innerWidth - 360))));
-  document.documentElement.style.setProperty("--chat-width", `${value}px`);
+  const value = Math.round(Math.max(360, Math.min(1100, width, innerWidth - 640)));
+  document.documentElement.style.setProperty("--code-width", `${value}px`);
   $("divider").ariaValueNow = String(value);
 }
 
 $("divider").addEventListener("pointerdown", (event) => event.target.setPointerCapture(event.pointerId));
 $("divider").addEventListener("pointermove", (event) => {
-  if (event.target.hasPointerCapture(event.pointerId)) resize(event.clientX - 4);
+  if (event.target.hasPointerCapture(event.pointerId)) resize(innerWidth - event.clientX - 3);
 });
 $("divider").addEventListener("keydown", (event) => {
-  const step = { ArrowLeft: -20, ArrowRight: 20 }[event.key];
+  const step = { ArrowLeft: 30, ArrowRight: -30 }[event.key];
   if (step) resize(Number(event.target.ariaValueNow) + step);
 });
-document.querySelectorAll("[data-show]").forEach((button) => {
-  button.onclick = () => show(button.dataset.show);
-});
+$("hide-sidebar").onclick = $("shade").onclick = () => showSidebar(false);
+$("show-sidebar").onclick = () => showSidebar(true);
+$("hide-code").onclick = () => showCode(false);
+$("show-code").onclick = () => { drawCode(); showCode(true); };
+
+// ---------- Settings ----------
+
+function remembered(changes) {
+  Object.assign(settings, changes);
+  try { localStorage.setItem(SETTINGS_STORE, JSON.stringify(settings)); } catch { /* not remembered */ }
+}
+
+function drawMode() {
+  $("mode").textContent = settings.mode === "agent" ? "Agent" : "Chat";
+  $("think").ariaPressed = String(settings.think);
+}
+
+$("mode").onclick = () => {
+  remembered({ mode: settings.mode === "agent" ? "chat" : "agent" });
+  drawMode();
+  status(settings.mode === "agent" ? "Agent writes, tests and repairs files" : "Chat only answers, and leaves your files alone");
+};
+$("think").onclick = () => {
+  remembered({ think: !settings.think });
+  drawMode();
+  status(settings.think ? "The model thinks first, which can take minutes" : "The model answers at once");
+};
+$("auto-test").onchange = () => remembered({ autoTest: $("auto-test").checked });
+$("open-settings").onclick = async () => {
+  await loadModels();
+  $("model-list").textContent = models.length ? models.join("\n") : "No model is connected. Start Ollama, then restart this server.";
+  $("settings").showModal();
+};
+$("close-settings").onclick = () => $("settings").close();
+
+// ---------- Attached files ----------
+
+function drawAttached() {
+  $("attached").replaceChildren(...attached.map(({ name }) => {
+    const chip = button(`${name} ×`, () => { attached = attached.filter((file) => file.name !== name); drawAttached(); });
+    chip.ariaLabel = `Take ${name} off`;
+    return chip;
+  }));
+}
+
+async function attach(files) {
+  const refused = [];
+  for (const file of files) {
+    const text = file.size <= 200_000 ? await file.text() : "\0";
+    if (text.includes("\0") || text.includes("\uFFFD")) { refused.push(file.name); continue; }
+    attached = [...attached.filter(({ name }) => name !== file.name), { name: file.name, content: text }];
+  }
+  drawAttached();
+  if (refused.length) status(`Only text and code files up to 200 KB work: ${refused.join(", ")} was left out`);
+}
+
+$("attach").onclick = () => $("file").click();
+$("file").onchange = async () => { await attach($("file").files); $("file").value = ""; };
+for (const type of ["dragover", "dragleave", "drop"]) {
+  $("chat").addEventListener(type, (event) => {
+    if (!event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    $("composer").classList.toggle("drop", type === "dragover");
+    if (type === "drop" && !running) attach(event.dataTransfer.files);
+  });
+}
 
 // ---------- Controls ----------
 
@@ -659,7 +796,7 @@ $("undo").onclick = () => {
   save();
 };
 $("preview").onclick = () => { setPreview(!previewing); drawCode(); };
-$("improve").onclick = () => { show("chat"); generate(IMPROVE, true); };
+$("improve").onclick = () => { if (narrow()) showCode(false); generate(IMPROVE, true); };
 $("copy").onclick = async () => {
   try {
     await navigator.clipboard.writeText(state.files[state.active].content);
@@ -683,11 +820,13 @@ $("download-all").onclick = async () => {
     if (!response.ok) throw new Error();
     saveAs(await response.blob(), `${state.project ?? "fastcoder-files"}.zip`);
   } catch {
-    $("speed").textContent = "Download failed. Check that the Fastcoder server is running.";
+    status("Download failed. Check that the Fastcoder server is running.");
   }
 };
 $("model").onchange = () => {
   try { localStorage.setItem(MODEL_STORE, $("model").value); } catch { /* not remembered */ }
+  drawPlace();
+  warmUp();
 };
 $("clear").onclick = async () => {
   await save();
@@ -696,39 +835,80 @@ $("clear").onclick = async () => {
   chatOnDisk = "[]";
   remember(null);
   setPreview(false);
-  $("speed").textContent = "Ready";
+  status("");
+  $("find").value = "";
+  if (narrow()) showSidebar(false);
   await drawProjects();
   drawChat();
   drawCode();
   $("prompt").focus();
 };
-$("project").onchange = async () => {
-  if (!$("project").value) return;
+$("find").oninput = drawHistory;
+$("rename").onclick = async () => {
+  $("menu").hidePopover();
+  const old = menuFor;
+  const name = prompt("New name", old)?.trim();
+  if (!name || name === old) return;
   try {
-    await openProject($("project").value);
-  } catch (error) {
-    $("speed").textContent = error.message;
-    await drawProjects();
-  }
+    if (state.project === old) await save();
+    await renameProject(old, name);
+    if (state.project === old) { state.project = name; remember(name); }
+  } catch (error) { status(error.message); }
+  await drawProjects();
+};
+$("remove").onclick = async () => {
+  $("menu").hidePopover();
+  const name = menuFor;
+  if (!confirm(`Remove "${name}" from the list? Its folder moves to ".removed" in your projects folder, so nothing is erased.`)) return;
+  try {
+    if (state.project === name) await save();
+    await removeProject(name);
+    if (state.project === name) { state.project = null; $("clear").click(); }
+  } catch (error) { status(error.message); }
+  await drawProjects();
 };
 addEventListener("focus", refresh);
 addEventListener("pagehide", save);
 
+// Where the chosen model runs: on this computer or somewhere else.
+function drawPlace() {
+  const name = $("model").value || server?.model || "";
+  const cloud = Boolean(server) && (!server.local || /[:-]cloud$/.test(name));
+  $("place").textContent = !server ? "Offline" : demo ? "Demo" : cloud ? "Cloud" : "Local";
+  $("place").className = `badge${!server ? " off" : cloud ? " cloud" : ""}`;
+  $("place").title = !server ? "The server is not running" : cloud ? "Your messages and files are sent to this model over the internet" : "The model runs on this computer";
+  $("tagline").textContent = !server ? "Start the server, then reload this page"
+    : demo ? "No model is connected yet, so replies are scripted"
+    : cloud ? "Your AI assistant, using a cloud model" : "Your private, local AI assistant";
+}
+
+// Load the model into memory before it is needed. Only on this computer, because a
+// request to a cloud model can cost money.
+function warmUp() {
+  if (!server || demo || running || $("place").textContent !== "Local") return;
+  fetch("/api/warm", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: $("model").value || server.model }),
+  }).catch(() => { /* the first message will say what is wrong */ });
+}
+
 async function loadModels() {
   const select = $("model");
+  let wanted = select.value;
+  try { wanted = localStorage.getItem(MODEL_STORE) ?? wanted; } catch { /* use the default */ }
   try {
-    const status = await (await fetch("/api/status")).json();
-    demo = status.provider === "demo";
-    models = demo ? [] : status.models;
-    let wanted = select.value;
-    try { wanted = localStorage.getItem(MODEL_STORE) ?? wanted; } catch { /* use the default */ }
-    select.replaceChildren(...(demo ? ["Demo, no model connected"] : models).map((name) => new Option(name)));
-    if (models.includes(wanted)) select.value = wanted;
+    server = await (await fetch("/api/status")).json();
+    demo = server.provider === "demo";
+    models = demo ? [] : server.models;
   } catch {
+    server = null;
     models = [];
-    select.replaceChildren(new Option("Server not reachable"));
   }
-  select.disabled = Boolean(running) || models.length < 2;
+  const auto = new Option(models.length ? `Auto model (${server.model})` : "Auto model", "");
+  select.replaceChildren(auto, ...models.map((name) => new Option(name)));
+  if (models.includes(wanted)) select.value = wanted;
+  drawPlace();
 }
 
 const openCompare = setUpCompare({
@@ -740,14 +920,20 @@ const openCompare = setUpCompare({
   },
 });
 $("compare").onclick = async () => {
+  $("settings").close();
   await loadModels(); // a model may have been installed since the page opened
   const last = state.messages.findLast((message) => message.role === "user")?.text;
-  openCompare({ models, demo, chosen: $("model").value, prompt: $("prompt").value.trim() || last || STARTERS[1] });
+  openCompare({ models, demo, chosen: $("model").value || server?.model, prompt: $("prompt").value.trim() || last || STARTERS[1] });
 };
-await loadModels();
-
+try { Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_STORE))); } catch { /* use the defaults */ }
+$("auto-test").checked = settings.autoTest;
+$("starters").replaceChildren(...STARTERS.map((text) => button(text, () => generate(text))));
+showSidebar(settings.sidebar && !narrow());
+drawMode();
 drawChat();
 drawCode();
+await loadModels();
+warmUp();
 try {
   await moveOldWork();
   let last = null;
@@ -759,3 +945,4 @@ try {
 await drawProjects();
 drawChat();
 drawCode();
+$("prompt").focus();
