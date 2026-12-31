@@ -103,11 +103,12 @@ th, td { text-align: left; padding: 7px 14px 7px 0; border-bottom: 1px solid var
 .command.done .commandstate { color: var(--green); }
 .command.failed .commandstate { color: #ff9d98; }
 .command:is(.running, .serving) .commandstate { color: var(--amber); }
-.commandrow .main { padding: 5px 14px; border-radius: 8px; background: var(--blue); color: white; }
-.commandrow .main:hover { background: #4f7fe0; }
+:is(.commandrow, .buildoffer) .main { padding: 5px 14px; border-radius: 8px; background: var(--blue); color: white; }
+:is(.commandrow, .buildoffer) .main:hover { background: #4f7fe0; }
 .command details { border-top: 1px solid var(--line); font-size: 14px; }
 .command summary { padding: 7px 14px; color: var(--soft); cursor: pointer; }
 .command .output { max-height: 280px; overflow: auto; padding-top: 2px; font-size: 13px; color: #cdd3df; scrollbar-width: thin; scrollbar-color: #3a4252 transparent; }
+.buildoffer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; padding: 10px 10px 10px 14px; border: 1px solid #4a6db5; border-radius: 12px; font-size: 14px; color: var(--soft); }
 .plan { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--side); overflow: hidden; }
 .plan.draft { border-color: #4a6db5; }
 .steps { margin: 0; padding: 12px 14px 12px 40px !important; }

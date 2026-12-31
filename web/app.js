@@ -4,7 +4,7 @@ import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
 import { renderMarkdown } from "./markdown.js";
 import { buildPage, mainPage, needsServer } from "./page.js";
-import { drawPlan, nextStep, planText, stepPrompt, stepRequest } from "./plan.js";
+import { drawPlan, isBigTask, nextStep, planText, stepPrompt, stepRequest } from "./plan.js";
 import { createProject, listProjects, projectName, readProject, removeProject, renameProject, saveChanges } from "./projects.js";
 import { streamReply } from "./stream.js";
 
@@ -255,6 +255,7 @@ function drawMessage(message) {
     }
     node.append(links);
   }
+  if (!isUser && !message.error && !running) node.append(...buildOffer(message));
   if (message.plan) node.append(planCard(message.plan));
   for (const command of message.commands ?? []) node.append(commandCard(message, command));
   const notes = [message.fixes?.length && `Fixed automatically\n${message.fixes.join("\n")}`, message.check].filter(Boolean);
@@ -263,6 +264,26 @@ function drawMessage(message) {
   }
   if (!node.childNodes.length) node.append(Object.assign(document.createElement("div"), { className: "waiting" }));
   return node;
+}
+
+// Chat mode only shows code. If an answer has a real amount of it, offer to make the files.
+function buildOffer(message) {
+  if (message !== state.messages.at(-1) || message.files?.length || message.plan) return [];
+  const blocks = [...message.text.matchAll(/^\s*```([\w+#-]*)[^\n]*\n([\s\S]*?)^\s*```\s*$/gm)]
+    .filter(([, language, code]) => !/^(bash|sh|shell|zsh|console|text)$/i.test(language) && code.trim().split("\n").length > 4);
+  const lines = blocks.reduce((total, [, , code]) => total + code.trim().split("\n").length, 0);
+  const at = state.messages.indexOf(message);
+  const request = state.messages.slice(0, at).findLast(({ role, label }) => role === "user" && !label)?.text;
+  if (lines < 12 || !request) return [];
+  const row = document.createElement("div");
+  row.className = "buildoffer";
+  row.append("Chat mode doesn't save or test code.", button("Build this", () => {
+    // Several files are a big task, so they get a plan first.
+    remembered({ mode: blocks.length > 1 ? "plan" : "agent" });
+    drawMode();
+    generate(request);
+  }, "main"));
+  return [row];
 }
 
 function drawChat() {
@@ -456,7 +477,11 @@ function handle(event, reply) {
       drawCode();
       break;
     case "file_fix":
-      state.files[event.name].content = event.content;
+      if (state.files[event.name]) state.files[event.name].content = event.content;
+      else { // a file that the repair adds
+        replaceFile(event.name, event.content);
+        reply.files.push(event.name);
+      }
       reply.fixes = [...(reply.fixes ?? []), `${event.name}: ${event.notes.join(", ")}`];
       drawCode();
       break;
@@ -513,7 +538,7 @@ async function prepare(text) {
 // Ask the model once. Returns "done", "partial", "stopped" or "failed".
 // ask: for a step of a plan, the step in short. The step starts with a clean history,
 // because the files and the plan say all that matters, and a small model has little room.
-async function askModel(text, { polish = false, label, ask, mode = "agent", think = settings.think, remind = true } = {}) {
+async function askModel(text, { polish = false, label, ask, mode = "agent", think = settings.think && !activePlan(), remind = true } = {}) {
   let outcome = "failed";
   if (!await prepare(text)) return outcome;
   const from = ask ? state.messages.length : label ? Math.max(0, state.messages.findLastIndex((message) => message.ask)) : 0;
@@ -662,13 +687,17 @@ function verdict(result, again) {
 // Write, test, and let the model repair what the test finds. One crash hides the
 // next, so a repair counts as progress when an old problem is gone, even if a new
 // one shows up. Repairs that make no progress, or that empty the page, are undone.
-async function generate(text, polish = false) {
+async function generate(text, polish = false, inOneGo = false) {
   text = text.trim();
   if (!text || running) return;
   const plan = activePlan();
   if (plan) pausePlan("Paused, because you sent a message");
   await refresh();
-  if (settings.mode === "plan" && !polish) { await makePlan(text); return; }
+  const big = settings.mode === "agent" && !inOneGo && !Object.keys(state.files).length && isBigTask(text);
+  if ((settings.mode === "plan" || big) && !polish) {
+    await makePlan(text, big ? "This is a big task, so I split it into steps. Each step is tested before the next one starts." : "");
+    return;
+  }
   const start = state.messages.length;
   if (await writeAndTest(text, { polish }) && settings.mode === "agent") offerCheck(start);
   bringDown(start);
@@ -704,7 +733,7 @@ async function checkAndRepair(text, polish = false) {
       "the request is fully done. Use edit blocks, and copy the FIND lines from the current files above, because they may " +
       "have changed. The ids in the HTML and in the JavaScript must match. Keep every other feature and the design.",
       // Quick first. If that didn't work, take the time to think.
-      { label: `Automatic fix, try ${round} of ${FIX_ROUNDS}`, think: settings.think || round > 1 },
+      { label: `Automatic fix, try ${round} of ${FIX_ROUNDS}`, think: (settings.think && !activePlan()) || round > 1 },
     );
     if (outcome !== "done") {
       restore(saved);
@@ -838,6 +867,7 @@ async function sendResult(command) {
   const text = failed
     ? `This command failed (exit code ${command.code ?? "unknown"}):\n${result}\nThe request is: "${lastRequest()}"\n\nFind the cause in the output, ` +
       "and fix it. If a test fails, first work out whether the program or the test is wrong. Never loosen or remove a correct test to make it pass. " +
+      "Look for the same mistake in the rest of the file, and correct every place at once. " +
       "Then write the run block for the command again. If the cause is a wrong command and not the files, write only the corrected run block."
     : `This command worked:\n${result}\nThe request is: "${lastRequest()}"\n\nIf the whole request is done now, answer with one or two sentences ` +
       "about the result, and write no code and no run block. If a part of it is still missing, do only that part. Don't add things that the request doesn't ask for.";
@@ -871,7 +901,7 @@ async function sendResult(command) {
 
 const activePlan = () => state.messages.findLast((message) => message.plan?.state === "going")?.plan;
 
-async function makePlan(text) {
+async function makePlan(text, reason = "") {
   if (!await prepare(text)) return;
   const message = { role: "assistant", text: "", files: [] };
   state.messages.push({ role: "user", text }, message);
@@ -885,11 +915,12 @@ async function makePlan(text) {
     const response = await fetch("/api/plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ request: text, names: Object.keys(state.files), model: $("model").value || null, think: settings.think }),
+      body: JSON.stringify({ request: text, names: Object.keys(state.files), model: $("model").value || null }),
       signal: controller.signal,
     });
     const answer = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(typeof answer.detail === "string" ? answer.detail : `The server answered ${response.status}.`);
+    message.text = reason;
     message.plan = { goal: text, steps: answer.steps, state: "draft" };
     remembered({ mode: "agent" }); // the next message is about this work, not a new plan
     drawMode();
@@ -911,6 +942,7 @@ function planCard(plan) {
   const add = (text, action, main) => buttons.push({ text, action, main });
   if (plan.state === "draft" && !running) {
     add("Start", () => startPlan(plan), true);
+    add("Do it in one go", () => { plan.state = "dropped"; generate(plan.goal, false, true); });
     add("Add a step", () => { plan.steps.push({ title: "", detail: "" }); drawChat(); });
     add("Cancel", () => { plan.state = "dropped"; drawChat(); save(); });
   } else if (plan.state === "paused" && !running) {

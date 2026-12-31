@@ -2,6 +2,14 @@
 // plan.state: draft (the user can change it), going, paused, done or dropped
 // step.state: undefined, working or done
 
+// A long list of wishes with a backend is too much for one reply of a small model.
+// Web pages without a backend are not: those work better in one piece.
+export function isBigTask(request) {
+  const wishes = request.split("\n").filter((line) => /^\s*([-*•]|\d+[.)])\s+\S/.test(line)).length;
+  const backend = /\b(back-?end|api|database|sqlite|sql server|postgres\w*|mysql|fastapi|flask|django|express|asp\.?net|laravel|node(\.?js)?)\b|\.net\b/i;
+  return wishes >= 4 && request.length > 400 && backend.test(request);
+}
+
 const MARKS = { done: "[done]", working: "[now]" };
 
 export const planText = (plan) => `Plan:\n${plan.steps.map(({ title, detail }, index) => `${index + 1}. ${title}: ${detail}`).join("\n")}`;
@@ -15,7 +23,8 @@ export function stepPrompt(plan, index) {
   const lines = plan.steps.map((step, at) => `${at + 1}. ${at === index ? "[now]" : MARKS[step.state] ?? "[later]"} ${stepRequest(step)}`);
   return `The goal of the whole project: ${plan.goal}\n\nThe plan:\n${lines.join("\n")}\n\n` +
     `Do only step ${index + 1} now: ${stepRequest(plan.steps[index])}\n\nKeep everything that the earlier steps made, and use its names. ` +
-    'Don\'t start on later steps. If the files already have everything for this step, answer only "Already done."';
+    'If this step can\'t do what the goal asks without a change to an earlier file, ' +
+    'change that file too. Never leave a part out, and never return a placeholder such as 0 for something that isn\'t there. Don\'t start on later steps. If the files already have everything for this step, answer only "Already done."';
 }
 
 function make(tag, className, ...children) {

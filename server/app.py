@@ -21,14 +21,15 @@ from .commands import router as commands_router
 from .commands import run_prompt
 from .design import BASE_CSS, BASE_NAME, has_page, is_static_site, needs_backend, plan, repair
 from .edits import ReplyFiles
+from .guides import guides_for
 from .planner import make_plan
 from .projects import router as projects_router
 from .providers import DemoProvider, ModelError, choose_provider
+from .python_repair import repair_python
 from .review import find_missing
 from .splitter import StreamSplitter
 
 REVIEW_SECONDS = 60
-PLAN_SECONDS = 240
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "60000"))
 
 SYSTEM_PROMPT = """You are a code generator. Reply with one or two sentences of \
@@ -39,7 +40,8 @@ and the file name, like this:
 print("hello")
 ```
 
-Write complete, runnable files. Don't repeat files that you don't change. Never write a \
+Write complete, runnable files. Comments say what the code does, never what you are thinking \
+or what is missing. Don't repeat files that you don't change. Never write a \
 second version of a file under a new name."""
 
 EDIT_PROMPT = """
@@ -109,7 +111,6 @@ class PlanRequest(BaseModel):
     request: str = Field(min_length=1)
     names: list[str] = []
     model: str | None = None
-    think: bool = False
 
 
 class ZipRequest(BaseModel):
@@ -148,7 +149,7 @@ def build_messages(request, design="", commands=""):
 
 
 async def generate_events(provider, request):
-    splitter = StreamSplitter(file.name for file in request.files)
+    splitter = StreamSplitter((file.name for file in request.files), request.about or request.messages[-1].content)
     started = time.perf_counter()
     first = None
     pieces = 0
@@ -161,6 +162,8 @@ async def generate_events(provider, request):
             design, add_base = plan(request.about or request.messages[-1].content, files)
         # A page of only HTML, CSS and JavaScript is tested in the browser instead.
         commands = "" if design and is_static_site(files) and not needs_backend(request.messages[-1].content) else run_prompt()
+        if commands and request.mode == "agent":
+            commands += guides_for(request.messages[-1].content, files)
         messages = build_messages(request, design, commands)
         if add_base:
             yield {"type": "file_start", "lang": "css", "name": BASE_NAME}
@@ -202,6 +205,9 @@ async def generate_events(provider, request):
         if add_base:
             old[BASE_NAME] = BASE_CSS
         for fixed_name, content, notes in repair(reply.written, old, request.polish or not has_page(files)):
+            yield {"type": "file_fix", "name": fixed_name, "content": content, "notes": notes}
+    if request.mode == "agent":
+        for fixed_name, content, notes in repair_python(dict(reply.written), dict(reply.now)):
             yield {"type": "file_fix", "name": fixed_name, "content": content, "notes": notes}
     yield {
         "type": "done",
@@ -289,10 +295,9 @@ async def plan_steps(body: PlanRequest, request: Request):
     if isinstance(provider, DemoProvider):
         raise HTTPException(400, "Plans need a real model. Connect Ollama first.")
     try:
-        making = make_plan(provider, body.model, body.request, body.names, body.think)
-        steps = await asyncio.wait_for(making, PLAN_SECONDS)
-    except asyncio.TimeoutError as error:
-        raise HTTPException(504, "The model took too long to make a plan. Try again, or turn Think off.") from error
+        steps = await make_plan(provider, body.model, body.request, body.names)
+    except TimeoutError as error:
+        raise HTTPException(504, "The model took too long to write a plan. Try again with a shorter request.") from error
     except ModelError as error:
         raise HTTPException(502, str(error)) from error
     if not steps:

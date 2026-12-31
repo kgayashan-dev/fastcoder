@@ -8,6 +8,7 @@ then spends its effort on content and on one distinct look.
 import re
 from pathlib import Path
 
+from ..guides import PAGE_GUIDE
 from .repair import BASE_CSS, repair  # noqa: F401 (used by server/app.py)
 
 BASE_NAME = "base.css"
@@ -28,6 +29,10 @@ website", no emoji as icons.
 more than two fonts.
 - Never link to image files that don't exist. Use <div class="photo" style="--c1:#..;--c2:#..">.
 - Every button and link must work. Style hover and keyboard focus."""
+
+PLAIN_GUIDE = "\n".join(line for line in DESIGN_GUIDE.splitlines() if 'class="photo"' not in line)
+BACKEND_FILE = re.compile(r"\.(py|cs|php|rb|go|java)$|(^|/)(package\.json|server\.[cm]?js)$", re.I)
+LOOKS = re.compile(r"\b(page|html|front-?end|design|colou?rs?|style|layout|button|table|form|phone|mobile)\b", re.I)
 
 BASE_GUIDE = """
 
@@ -73,6 +78,11 @@ def is_web_request(text, files):
 
 def plan(text, files):
     """Return (extra system prompt, whether to add base.css to the project)."""
+    if files and not is_static_site(files) and any(BACKEND_FILE.search(file["name"]) for file in files):
+        # base.css is a second file, which the project's own server may not serve.
+        if has_page(files):
+            return (PLAIN_GUIDE, False) if LOOKS.search(text) else ("", False)
+        return (PLAIN_GUIDE + PAGE_GUIDE, False) if WEB.search(text) or LOOKS.search(text) else ("", False)
     if not is_web_request(text, files):
         return "", False
     has_base = any(file["name"] == BASE_NAME for file in files)

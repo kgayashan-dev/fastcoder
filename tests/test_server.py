@@ -4,6 +4,8 @@ import json
 import os
 import random
 import re
+import subprocess
+import sys
 import time
 import zipfile
 
@@ -15,10 +17,12 @@ from server import providers
 from server.app import GenerateRequest, app, build_messages, generate_events
 from server.design import BASE_CSS, EXAMPLE, plan
 from server.design.repair import contrast, repair, theme_of
-from server import commands, projects
+from server import commands, planner, projects
 from server.commands import run_events
 from server.edits import apply_edits
+from server.guides import DATABASE_GUIDE, FASTAPI_GUIDE, PAGE_GUIDE, guides_for
 from server.planner import read_steps
+from server.python_repair import repair_python
 from server.providers import ModelError, OpenAICompatibleProvider
 from server.splitter import StreamSplitter, parse_info
 
@@ -584,9 +588,12 @@ def test_plans_are_read_from_the_answers_of_small_models(monkeypatch):
         {"title": "Page", "detail": "Create index.html: a list."},
         {"title": "Add tests for every function in", "detail": "Add tests for every function in the file"},
     ]
+    seen = []
     assert read_steps("I can't do that.") == [] and len(read_steps("1. a: b\n" * 30)) == 10
 
     def handler(req):
+        if req.method == "POST":
+            seen.append(req.content)
         text = "Sorry" if "zzz" in req.content.decode() else answer
         return httpx.Response(200, text=f'data: {json.dumps({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]})}\n\n')
 
@@ -596,6 +603,9 @@ def test_plans_are_read_from_the_answers_of_small_models(monkeypatch):
         app.state.provider = OpenAICompatibleProvider("http://model/v1", "m")
         assert len(client.post("/api/plan", json={"request": "A shop"}).json()["steps"]) == 3
         assert client.post("/api/plan", json={"request": "zzz"}).status_code == 502
+        assert all(json.loads(body).get("reasoning_effort") == "none" for body in seen)
+        monkeypatch.setattr(planner, "SECONDS", -1)
+        assert client.post("/api/plan", json={"request": "A shop"}).status_code == 504
 
 
 def test_a_page_with_a_server_can_still_run_commands(monkeypatch):
@@ -630,3 +640,95 @@ def test_a_long_wait_can_be_explained(monkeypatch):
         assert client.get("/api/loaded").json() == {"loaded": ["other:7b"]}
         app.state.provider = OpenAICompatibleProvider("https://cloud.example/v1", "m")
         assert client.get("/api/loaded").json() == {"loaded": None}
+
+
+def test_a_name_on_the_first_line_of_a_block_is_used():
+    text = "A.\n```\nrequirements.txt\nfastapi\n```\n```python\n# src/app.py\nx = 1\n```\n```conftest.py\ny = 2\n```\n" \
+           "```python\nimport os\nz = 3\n```\n```json\n{}\n```\n```\n```\n"
+    for cut in (1, 5, 999):
+        _, files, chat = commands_in(text, cut)
+        assert chat == "A.\n"
+        assert files == {"requirements.txt": "fastapi\n", "src/app.py": "x = 1\n", "conftest.py": "y = 2\n",
+                         "main.py": "import os\nz = 3\n", "main.json": "{}\n", "snippet.txt": ""}
+    assert run(["```python\nprint(1)"])[1] == {"main.py": "print(1)"}
+
+
+def test_a_forgotten_name_comes_from_the_text_around_it():
+    def names(text, existing=(), request=""):
+        splitter = StreamSplitter(existing, request)
+        return [e["name"] for e in splitter.feed(text) + splitter.finish() if e["type"] == "file_start"]
+
+    text = "I will create `requirements.txt`, `database.py` and `test_database.py`.\n```text\nfastapi\n```\n```python database.py\nx\n```\n"
+    assert names(text) == ["requirements.txt", "database.py"]
+    assert names("```\nfastapi\n```\n", request="Create requirements.txt and main.py") == ["requirements.txt"]
+    assert names("Now **src/api.py**:\n```python\nx = 1\n```\n", ["main.py"]) == ["src/api.py"]
+    assert names("```python\nx = 1\n```\n", ["app.py"], "Add test_app.py") == ["app.py"]  # the only one there is
+    # Quoted code is no file, and must never replace one
+    quote = "In `a.py` I see:\n```python\nx = 1\n...\n```\nThat is wrong.\n```edit a.py\nz\n```\n"
+    assert names(quote, ["a.py", "b.py"]) == ["a.py"]
+    splitter = StreamSplitter(["a.py", "b.py"])
+    shown = "".join(e["text"] for piece in quote for e in splitter.feed(piece) if e["type"] == "chat")
+    assert shown == quote.split("```edit")[0]
+    assert names("Better.\n```html\n<p>\n```\n", request="Version 2.5 of the site") == ["index.html"]
+
+
+def test_guides_are_added_only_where_they_help():
+    task = "Build a stock app with Python, FastAPI and SQLite"
+    assert guides_for(task, []) == DATABASE_GUIDE + FASTAPI_GUIDE
+    assert guides_for("Build a website for a cafe", []) == ""
+    assert guides_for("Build an Express API with SQLite", []) == ""
+    done = [{"name": "conftest.py", "content": ""}, {"name": "main.py", "content": "from fastapi import FastAPI"}]
+    assert guides_for(task, done) == ""
+
+
+def test_a_page_of_a_backend_has_everything_in_one_file():
+    backend = [{"name": "main.py", "content": "from fastapi import FastAPI"}]
+    guide, base = plan("Page: Create index.html with the table", backend)
+    assert not base and "base.css" not in guide and PAGE_GUIDE in guide and "photo" not in guide
+    assert plan("API: Create main.py with the routes", backend) == ("", False)
+    assert PAGE_GUIDE not in plan("Make the button blue", [*backend, {"name": "index.html", "content": "<p>"}])[0]
+    assert plan("A website for a cafe", [])[1]
+
+
+def test_the_code_in_the_guides_works(tmp_path):
+    pytest.importorskip("sqlalchemy")
+    for name, code in re.findall(r"```python (\S+)\n(.*?)```", DATABASE_GUIDE + FASTAPI_GUIDE, re.S):
+        (tmp_path / name).write_text(code)
+    (tmp_path / "index.html").write_text("<p>Hi")
+    for number in (1, 2):  # each test must start with an empty database
+        (tmp_path / f"test_{number}.py").write_text(
+            "from fastapi.testclient import TestClient\nfrom main import app\nfrom database import Room, SessionLocal\nclient = TestClient(app)\n"
+            "def test_it():\n    r = client.post('/api/rooms', json={'name': 'A', 'price': 5})\n"
+            "    assert (r.status_code, r.json()) == (201, {'id': 1, 'name': 'A', 'price': 5})\n"
+            "    assert SessionLocal().query(Room).count() == 1 and client.get('/api/rooms/1').json()['name'] == 'A'\n"
+            "    assert client.get('/api/rooms/2').status_code == 404 and client.get('/').text == '<p>Hi'\n"
+            "    assert client.post('/api/rooms', json={'name': '', 'price': 5}).status_code == 422\n")
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=tmp_path, capture_output=True, text=True)
+    assert "2 passed" in done.stdout, done.stdout[-2000:]
+    assert not (tmp_path / "app.db").exists()  # the real database is never touched
+
+
+def test_forgotten_imports_and_test_database_are_added():
+    database = "import os\nfrom sqlalchemy.orm import DeclarativeBase\nurl = os.getenv('DATABASE_URL')\nengine = SessionLocal = 1\n\nclass Base(DeclarativeBase):\n    pass\n"
+    test = '"""Doc."""\nfrom database import Base\n\n@pytest.fixture\ndef db():\n    return SessionLocal()\n\ndef test_a(db):\n    x = [y for y in range(3)]\n    assert datetime.now() and Base and mystery\n'
+    fixed = {name: (text, notes) for name, text, notes in repair_python({"test_db.py": test}, {"database.py": database, "test_db.py": test})}
+    text = fixed["test_db.py"][0]
+    assert text.startswith('"""Doc."""\nimport pytest\nfrom datetime import datetime\nfrom database import Base\nfrom database import SessionLocal\n')
+    assert "mystery" not in str(fixed["test_db.py"][1])  # never guess
+    assert "from database import Base, engine" in fixed["conftest.py"][0]
+    # Good files, broken files and other people's set-ups stay as they are
+    assert not list(repair_python({"a.py": "import os\nprint(os.name)\n"}, {"a.py": "import os\nprint(os.name)\n"}))
+    assert not list(repair_python({"a.py": "def broken(:\n"}, {"a.py": "def broken(:\n"}))
+    assert not list(repair_python({"test_a.py": "x = 1\n"}, {"test_a.py": "x = 1\n", "database.py": database, "conftest.py": ""}))
+
+
+def test_json_bodies_are_read_from_the_body():
+    code = "from fastapi import Depends, FastAPI\nfrom pydantic import BaseModel\napp = FastAPI()\n\nclass Sell(BaseModel):\n    amount: int\n\n" \
+           '@app.post("/sell/{item}")\ndef sell(item: int, request: Sell = Depends(), db: int = Depends(get_db)):\n    pass\n\n' \
+           '@app.get("/find")\ndef find(filters: Sell = Depends()):\n    pass\n\ndef get_db():\n    pass\n'
+    [(_, fixed, notes)] = repair_python({"main.py": code}, {"main.py": code})
+    assert "request: Sell, db: int = Depends(get_db)" in fixed and "filters: Sell = Depends()" in fixed
+    assert notes == ["Sell is read from the JSON body"]
+    late = "import os\n\ndef f():\n    return os, json\n\nimport re\n"
+    [(_, fixed, _)] = repair_python({"a.py": late}, {"a.py": late})
+    assert fixed.startswith("import json\nimport os\n")

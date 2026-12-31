@@ -30,7 +30,8 @@ listed too, but they are never the default, because they can cost money.
 ### The controls
 
 - **Agent / Plan / Chat** below the message box: Agent does one task. Plan splits a big task
-  into steps. Chat only answers.
+  into steps. Chat only answers. If its answer has a lot of code, **Build this** sends
+  the same request to Agent or Plan.
 - **Think** lets the model reason before it answers. That is much slower, so it is off at
   first. The agent turns it on by itself when a quick repair didn't work.
 - **Auto model** uses the default model. The badge at the top right says whether the chosen
@@ -88,7 +89,18 @@ whether to try again or go on. You can close the page and continue later.
 
 Each step starts with a fresh history: the model gets the plan, the current files and only
 this step. That is what lets a small model finish a long task. The code is in
-`server/planner.py` and `web/plan.js`.
+`server/planner.py` and `web/plan.js`. Plans and their
+steps ignore **Think**, because it would add minutes to each step. Only a second repair uses it.
+
+In Agent mode, a long request with a backend gets a plan by itself. "Do it in one go" on the
+plan skips the steps.
+
+Python tasks with FastAPI or a database also get a short, tested example of the parts that small
+models often get wrong, such as a separate database for the tests (`server/guides.py`). Add
+examples for your own tools there.
+
+After each reply, `server/python_repair.py` adds forgotten imports, and a temporary database for the
+tests, without asking the model. It never guesses: a name that it doesn't know stays as it is.
 
 ### Commands, with your approval
 
