@@ -4,6 +4,8 @@ import { setUpCompare } from "./compare.js";
 import { highlight } from "./highlight.js";
 import { renderMarkdown } from "./markdown.js";
 import { buildPage, mainPage, needsServer } from "./page.js";
+import { compareFiles, drawDiff } from "./diff.js";
+import { designText, readPicture } from "./picture.js";
 import { drawPlan, isBigTask, nextStep, planText, stepPrompt, stepRequest } from "./plan.js";
 import { createProject, listProjects, projectName, readProject, removeProject, renameProject, saveChanges } from "./projects.js";
 import { streamReply } from "./stream.js";
@@ -18,6 +20,7 @@ const IMPROVE = "Improve this page. Rewrite index.html only: make the headline s
   "replace general phrases with concrete details, and use hero, split, photo and dark so that no two sections " +
   "next to each other look alike. Keep every id, every script and every feature. " +
   "Change style.css only if the colours don't suit the subject.";
+const MOST_PICTURES = 2;
 const FIX_ROUNDS = 3;
 const MOST_STEPS = 8; // automatic replies to command results, for one request
 const STARTERS = [
@@ -38,9 +41,11 @@ let models = [];
 let server = null;       // the last answer of /api/status, or null if it is away
 let projects = [];       // {name, modified}, newest first
 let attached = [];       // {name, content} to add with the next message
+let pictures = [];       // {name, picture, thumb, colours} of designs, for the next message
 let settings = { think: false, mode: "agent", autoTest: true, sidebar: true };
 let paintQueued = false;
 const jobs = new Map();  // command -> AbortController, while it runs
+const versions = new WeakMap(); // diff -> {before, after}, the whole texts, for Undo
 const cards = new WeakMap(); // command -> its card on the page
 let thinkingSince = 0;   // 0 when the model is not thinking
 
@@ -259,6 +264,7 @@ function drawMessage(message) {
   node.className = `message ${message.role}${message.error ? " error" : ""}${message.label ? " auto" : ""}`;
   if (isUser || message.error) node.append(message.label ?? message.text);
   else node.append(...renderMarkdown(message.text.trim()));
+  if (message.seen) node.append(seenCard(message.seen));
   if (message.files?.length) {
     const links = document.createElement("div");
     links.className = "filelinks";
@@ -266,12 +272,18 @@ function drawMessage(message) {
       const live = name === writing && message === state.messages.at(-1);
       const places = message.changes?.[name];
       const link = button(icon("code"), () => openFile(name), `filelink${live ? " writing" : ""}`);
-      link.append(places ? `${name}, ${places} ${places === 1 ? "place" : "places"} changed` : name);
+      if (message.diffs?.[name]) {
+        node.append(diffCard(name, message.diffs[name]));
+        continue;
+      }
+      if (name === "base.css") link.title = "Ready-made styles that Fastcoder adds to every website";
+      link.append(name === "base.css" ? "base.css, ready-made styles" : places ? `${name}, ${places} ${places === 1 ? "place" : "places"} changed` : name);
       links.append(link);
     }
-    node.append(links);
+    if (links.children.length) node.append(links);
   }
   if (!isUser && !message.error && !running) node.append(...buildOffer(message));
+  if (message.choice && !running) node.append(choiceCard(message));
   if (message.plan) node.append(planCard(message.plan));
   for (const command of message.commands ?? []) node.append(commandCard(message, command));
   const notes = [message.fixes?.length && `Fixed automatically\n${message.fixes.join("\n")}`, message.check].filter(Boolean);
@@ -280,6 +292,65 @@ function drawMessage(message) {
   }
   if (running && message === state.messages.at(-1) && !isUser && !message.error) node.append(activity());
   return node;
+}
+
+const sentPictures = () => (pictures.length ? { thumbs: pictures.map(({ thumb }) => thumb) } : undefined);
+
+// The attached pictures, and what the model saw in them.
+function seenCard({ thumbs, text }) {
+  const card = Object.assign(document.createElement("div"), { className: "seen" });
+  card.append(...thumbs.map((src) => Object.assign(new Image(), { src, alt: "Attached design" })));
+  if (!text) return card; // the model is still looking
+  const details = document.createElement("details");
+  details.append(Object.assign(document.createElement("summary"), { textContent: "What I saw in the picture" }),
+    Object.assign(document.createElement("p"), { textContent: text }));
+  card.append(details);
+  return card;
+}
+
+function diffCard(name, diff) {
+  const buttons = [{ text: "Open", action: () => openFile(name) }];
+  const texts = versions.get(diff);
+  const now = state.files[name]?.content;
+  const swap = (to, undone) => () => {
+    replaceFile(name, to);
+    diff.undone = undone;
+    state.active = name;
+    setPreview(false);
+    drawChat();
+    drawCode();
+    save();
+  };
+  if (texts && !running && texts.before !== undefined) {
+    if (!diff.undone && now === texts.after) buttons.push({ text: "Undo", action: swap(texts.before, true) });
+    if (diff.undone && now === texts.before) buttons.push({ text: "Put back", action: swap(texts.after, false) });
+  }
+  return drawDiff(name, diff, buttons);
+}
+
+// Show what a reply changed. The styles that Fastcoder adds itself are not worth reading.
+function noteChanges(reply, before) {
+  const now = fileTexts();
+  for (const name of reply.files) {
+    if (name === "base.css" || now[name] === undefined) continue;
+    const diff = compareFiles(before[name], now[name]);
+    if (!diff) continue;
+    versions.set(diff, { before: before[name], after: now[name] });
+    reply.diffs = { ...reply.diffs, [name]: diff };
+  }
+}
+
+// After an earlier version is back, say which changes of this request no longer count.
+function markUndone() {
+  const now = fileTexts();
+  const settled = new Set();
+  for (const message of state.messages.slice(state.messages.findLastIndex(isRequest)).reverse()) {
+    for (const [name, diff] of Object.entries(message.diffs ?? {})) {
+      if (settled.has(name)) continue;
+      if (versions.get(diff)?.after === now[name]) settled.add(name);
+      else diff.undone = true;
+    }
+  }
 }
 
 // Chat mode only shows code. If an answer has a real amount of it, offer to make the files.
@@ -293,11 +364,11 @@ function buildOffer(message) {
   if (lines < 12 || !request) return [];
   const row = document.createElement("div");
   row.className = "buildoffer";
-  row.append("Chat mode doesn't save or test code.", button("Build this", () => {
+  row.append("This code isn't saved or tested yet.", button("Build this", () => {
     // Several files are a big task, so they get a plan first.
     remembered({ mode: blocks.length > 1 ? "plan" : "agent" });
     drawMode();
-    generate(request);
+    generate(request, { kind: "work" });
   }, "main"));
   return [row];
 }
@@ -449,6 +520,7 @@ function setRunning(controller) {
   $("send").classList.toggle("stop", Boolean(running));
   for (const id of ["clear", "compare", "model", "mode", "think", "attach"]) $(id).disabled = Boolean(running);
   document.body.classList.toggle("working", Boolean(running));
+  drawAttached(); // pictures that are being sent show in the message instead
   drawHistory();
   drawChat();
 }
@@ -488,7 +560,12 @@ function handle(event, reply) {
         reply.files = reply.files.filter((name) => name !== event.name);
         state.active = reply.files.at(-1) ?? Object.keys(state.files)[0] ?? null;
       } else {
-        state.files[event.name].content = event.content;
+        if (reply.files.includes(event.name)) state.files[event.name].content = event.content;
+        else { // the model forgot the name, and the server found the file
+          replaceFile(event.name, event.content);
+          reply.files.push(event.name);
+          state.active = event.name;
+        }
         reply.changes = { ...reply.changes, [event.name]: (reply.changes?.[event.name] ?? 0) + event.applied };
       }
       reply.failed = [...(reply.failed ?? []), ...event.failed];
@@ -524,12 +601,12 @@ function handle(event, reply) {
 }
 
 // If the first word takes long, say why. Returns a function that stops the explanations.
-function explainWait() {
+function explainWait(reading = "The model is reading the request") {
   const wanted = $("model").value || server?.model;
   const timer = setInterval(async () => {
     const { loaded } = await fetch("/api/loaded").then((response) => response.json()).catch(() => ({}));
     if (!loaded || over) return;
-    if (loaded.includes(wanted)) status("The model is reading the request");
+    if (loaded.includes(wanted)) status(reading);
     else if (loaded.length) status(`Waiting: another program is using ${loaded.join(", ")} in Ollama. Close it, or choose that model here`);
     else status(`Loading ${wanted} into memory`);
   }, 8000);
@@ -556,22 +633,24 @@ async function prepare(text) {
 // Ask the model once. Returns "done", "partial", "stopped" or "failed".
 // ask: for a step of a plan, the step in short. The step starts with a clean history,
 // because the files and the plan say all that matters, and a small model has little room.
-async function askModel(text, { polish = false, label, ask, mode = "agent", think = settings.think && !activePlan(), remind = true } = {}) {
+async function askModel(text, { polish = false, label, ask, mode = "agent", think = settings.think && !activePlan(), remind = true, talk, seen } = {}) {
   let outcome = "failed";
   if (!await prepare(text)) return outcome;
-  const from = ask ? state.messages.length : label ? Math.max(0, state.messages.findLastIndex((message) => message.ask)) : 0;
+  // For a conversation the last few messages are enough, and automatic fixes only distract.
+  const from = talk ? Math.max(0, state.messages.length - 8) : ask ? state.messages.length : label ? Math.max(0, state.messages.findLastIndex((message) => message.ask)) : 0;
   // Errors are only for the person. The code itself is sent below, as the current files.
   const history = state.messages.slice(from)
-    .filter((message) => !message.error && (message.text || message.plan || message.files?.length || message.commands?.length))
-    .map(({ role, text: said, plan, commands = [] }) => ({
+    .filter((message) => !message.error && !(talk && message.label) && (message.text || message.plan || message.files?.length || message.commands?.length))
+    .map(({ role, text: said, plan, commands = [], seen: saw }) => ({
       role,
-      content: [said.trim(), plan && planText(plan), ...commands.map(({ text: line }) => `\`\`\`run\n${line}\n\`\`\``)].filter(Boolean).join("\n\n") || "Done.",
+      content: [said.trim(), saw?.design, plan && planText(plan), ...commands.map(({ text: line }) => `\`\`\`run\n${line}\n\`\`\``)].filter(Boolean).join("\n\n") || "Done.",
     }));
   const reply = { role: "assistant", text: "", files: [] };
-  state.messages.push({ role: "user", text, label, ask }, reply);
+  const before = fileTexts();
+  state.messages.push({ role: "user", text, label, ask, talk, seen }, reply);
   const body = {
-    messages: [...history, { role: "user", content: text }],
-    files: currentFiles(),
+    messages: [...history, { role: "user", content: [text, seen?.design].filter(Boolean).join("\n\n") }],
+    files: talk === "talk" ? [] : currentFiles(),
     model: $("model").value || null, // empty means the default model
     mode,
     think,
@@ -615,6 +694,7 @@ async function askModel(text, { polish = false, label, ask, mode = "agent", thin
       else reply.text = "The model sent an empty reply. Try rewording the request.";
     }
     writing = null;
+    noteChanges(reply, before);
     setRunning(null);
     drawTrace();
     drawChat();
@@ -625,12 +705,12 @@ async function askModel(text, { polish = false, label, ask, mode = "agent", thin
 }
 
 // Test the page. Returns what checkPage does.
-async function testPage() {
+async function testPage(files = fileTexts()) {
   const controller = new AbortController();
   setRunning(controller);
   status("Testing the page");
   try {
-    return await checkPage(fileTexts(), controller.signal);
+    return await checkPage(files, controller.signal);
   } finally {
     setRunning(null);
     status(controller.signal.aborted ? "Stopped" : "Tested the page");
@@ -650,6 +730,7 @@ const list = (problems) => problems.map((problem) => `- ${problem}`).join("\n");
 function restore(files) {
   state.files = files;
   if (!files[state.active]) state.active = Object.keys(files)[0];
+  markUndone();
   drawCode();
 }
 
@@ -680,77 +761,213 @@ async function findMissing(request, inventory) {
 
 const lastReply = () => state.messages.findLast((message) => message.role === "assistant" && !message.error);
 
+const IS_FIX = /^\W*(please |kindly |now |can you |could you )*(fix|repair|correct|solve)\b/i;
+// Line numbers move when the page changes, so they don't count.
+const sameProblem = (problem) => problem.replace(/\d+/g, "");
+const ABOUT_FIXING = /\b(fix|repair|bug|error|broken|break|work|wrong|problem|issue|crash|fail|empty|complete|finish|nothing happens)/i;
+const COMMON_WORDS = /^(products?|items?|pages?|button|input|click|change|list|text)$/;
+const wordsOf = (text) => (text.toLowerCase().match(/[a-z]{4,}/g) ?? []).filter((word) => !COMMON_WORDS.test(word));
+
+// The parts of the page that a problem names: #ids and quoted labels
+const partsOf = (problem) => (problem.match(/#[\w-]+|"[^"]*"/g) ?? []).join(" ");
+
+// Problems that the page had before this change and that the request isn't about.
+// "before" has the files from before the change.
+async function oldProblems(request, before, problems) {
+  if (!before || !problems.length || !mainPage(before) || ABOUT_FIXING.test(request)) return [];
+  const tested = await testPage(before);
+  const had = new Set((tested?.problems ?? []).map(sameProblem));
+  const asked = new Set(wordsOf(request));
+  return problems.filter((problem) => had.has(sameProblem(problem)) && !wordsOf(partsOf(problem)).some((word) => asked.has(word)));
+}
+
 // Look at the last reply: which edits didn't fit, what fails on the page, what is missing.
-async function inspect(request) {
+// "skip" has the old problems that aren't part of this request.
+async function inspect(request, skip = new Map(), before) {
   const failed = lastReply().failed ?? [];
   if (!mainPage(state.files) || !settings.autoTest || needsServer(state.files)) {
     return { problems: [], failed, works: true, sure: true, page: false };
   }
   const tested = await testPage();
   if (!tested) return null;
+  if (before) for (const problem of await oldProblems(request, before, tested.problems)) skip.set(sameProblem(problem), problem);
+  tested.problems = tested.problems.filter((problem) => !skip.has(sameProblem(problem)));
   const works = !tested.problems.length;
   if (request) tested.problems.push(...unusedPhotos(request, fileTexts()));
   if (tested.problems.length || failed.length || !request) return { problems: tested.problems, failed, works, sure: true, page: true };
+  // A list of what is on the page can't show whether a fault is gone, so don't let the model guess.
+  if (IS_FIX.test(request)) return { problems: [], failed, works, sure: true, page: true, fix: true };
   const { missing, sure } = await findMissing(request, tested.inventory);
   return { problems: missing, failed, works, sure, page: true };
 }
 
+// A script with a syntax error does not run at all, which also hides its other problems.
+const isBrokenScript = (problems) => problems.some((problem) => problem.includes("SyntaxError"));
 const isEmptyPage = (problems) => problems.some((problem) => problem.includes("is empty after"));
 
 function verdict(result, again) {
   if (!result.page) return again ? "All changes are made now." : "";
   const start = again ? "Tested again: it works" : "Tested the page: it works";
+  if (result.fix) return `${start} without errors. I can't check every fix in your list, so try them yourself.`;
   return result.sure ? `${start} and nothing is missing.` : `${start}. The check for missing parts didn't finish, so compare it with your request yourself.`;
 }
 
 // Write, test, and let the model repair what the test finds. One crash hides the
 // next, so a repair counts as progress when an old problem is gone, even if a new
 // one shows up. Repairs that make no progress, or that empty the page, are undone.
-async function generate(text, polish = false, inOneGo = false) {
+// Ask the server what a message wants: talk, question, new or work.
+async function intentOf(text) {
+  // The person sees the message at once, while the model may need a second.
+  const shown = [{ role: "user", text, seen: sentPictures() }, { role: "assistant", text: "", files: [] }];
+  state.messages.push(...shown);
+  const controller = new AbortController();
+  setRunning(controller);
+  status("Reading your message");
+  $("log").scrollTop = $("log").scrollHeight;
+  try {
+    const response = await fetch("/api/intent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, has_files: Object.keys(state.files).some((name) => name !== "base.css"), model: $("model").value || null }),
+      signal: controller.signal,
+    });
+    return (await response.json()).kind ?? "work";
+  } catch {
+    return controller.signal.aborted ? null : "work";
+  } finally {
+    state.messages = state.messages.filter((message) => !shown.includes(message));
+    setRunning(null);
+    status("");
+  }
+}
+
+function choiceCard(message) {
+  const row = document.createElement("div");
+  row.className = "buildoffer";
+  const request = message.choice;
+  const settle = () => { state.messages.splice(state.messages.indexOf(message) - 1, 2); };
+  row.append("Is this a new project?", button("Start a new project", async () => {
+    settle();
+    await $("clear").onclick();
+    generate(request, { kind: "work" });
+  }, "main"), button("Change this one", () => {
+    settle();
+    generate(request, { kind: "work" });
+  }, "soft"));
+  return row;
+}
+
+// Let the model describe the attached pictures. Returns { thumbs, text, design },
+// undefined if there are none, or null if it was stopped or failed.
+async function lookAtPictures(request) {
+  if (!pictures.length) return undefined;
+  const now = pictures;
+  const shown = [{ role: "user", text: request, seen: sentPictures() }, { role: "assistant", text: "", files: [] }];
+  state.messages.push(...shown);
+  const controller = new AbortController();
+  setRunning(controller);
+  drawChat();
+  $("log").scrollTop = $("log").scrollHeight;
+  status("Looking at the picture");
+  const colours = now.map((one) => one.colours).join("; second picture: ");
+  const explained = explainWait("The model is looking at the picture");
+  let problem = "";
+  try {
+    const response = await fetch("/api/look", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request, pictures: now.map((one) => one.picture), colours, model: $("model").value || null }),
+      signal: controller.signal,
+    });
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof answer.detail === "string" ? answer.detail : `The server answered ${response.status}.`);
+    pictures = [];
+    drawAttached();
+    return { thumbs: now.map((one) => one.thumb), text: `${answer.text}\n\nColours: ${colours}`, design: designText(answer.text, colours) };
+  } catch (error) {
+    if (!controller.signal.aborted) problem = error.message;
+    $("prompt").value = request; // the picture is still attached, so the person can try again
+    return null;
+  } finally {
+    explained();
+    state.messages = state.messages.filter((message) => !shown.includes(message));
+    if (problem) state.messages.push({ role: "assistant", text: problem, error: true });
+    setRunning(null);
+    status(controller.signal.aborted ? "Stopped" : "");
+    drawChat();
+  }
+}
+
+// kind: what the message wants, if that is known already
+async function generate(text, { polish = false, inOneGo = false, kind } = {}) {
   text = text.trim();
   if (!text || running) return;
+  if (settings.mode !== "chat" && !polish && !inOneGo) {
+    kind ??= await intentOf(text);
+    if (!kind) { $("prompt").value = text; return; } // stopped
+    if (kind === "talk" || kind === "question") {
+      const seen = await lookAtPictures(text);
+      if (seen !== null) await askModel(text, { mode: "chat", talk: seen ? "question" : kind, seen });
+      return;
+    }
+    if (kind === "new") {
+      state.messages.push({ role: "user", text, talk: "choice" }, { role: "assistant", text: `This looks like a new project, and "${state.project}" already has files.`, files: [], choice: text });
+      drawChat();
+      $("log").scrollTop = $("log").scrollHeight;
+      save();
+      return;
+    }
+  }
+  const seen = await lookAtPictures(text);
+  if (seen === null) return;
   const plan = activePlan();
   if (plan) pausePlan("Paused, because you sent a message");
   await refresh();
   const big = settings.mode === "agent" && !inOneGo && !Object.keys(state.files).length && isBigTask(text);
   if ((settings.mode === "plan" || big) && !polish) {
-    await makePlan(text, big ? "This is a big task, so I split it into steps. Each step is tested before the next one starts." : "");
+    await makePlan(text, big ? "This is a big task, so I split it into steps. Each step is tested before the next one starts." : "", seen);
     return;
   }
   const start = state.messages.length;
-  if (await writeAndTest(text, { polish }) && settings.mode === "agent") offerCheck(start);
+  if (await writeAndTest(text, { polish, seen }) && settings.mode === "agent") offerCheck(start);
   bringDown(start);
 }
 
 // Returns true if the result is good, as far as the checks can tell.
-async function writeAndTest(text, { polish = false, label, ask } = {}) {
-  if (settings.mode === "chat" && !polish && !ask) return await askModel(text, { mode: "chat" }) === "done";
+async function writeAndTest(text, { polish = false, label, ask, seen } = {}) {
+  if (settings.mode === "chat" && !polish && !ask) return await askModel(text, { mode: "chat", seen }) === "done";
   const isChange = Object.keys(state.files).length > 0 && !text.endsWith("?");
-  if (await askModel(text, { polish, label, ask }) !== "done") return false;
+  const before = isChange && !ask && !polish ? fileTexts() : undefined;
+  if (await askModel(text, { polish, label, ask, seen }) !== "done") return false;
   if (demo || (ask && /already (done|there|in place|complete)/i.test(lastReply().text))) return true;
   if (isChange && !lastReply().files?.length && !lastReply().failed?.length && !lastReply().commands) {
     const retry = `You didn't write any code. Do this request now, with edit blocks for the files that change:\n${text}`;
     if (await askModel(retry, { polish, label: "Automatic retry, because the reply had no code" }) !== "done") return false;
   }
   if (!lastReply().files?.length && !lastReply().failed?.length) return true;
-  return checkAndRepair(ask ?? text, polish);
+  return checkAndRepair(ask ?? text, polish, before);
 }
 
-async function checkAndRepair(text, polish = false) {
+async function checkAndRepair(text, polish = false, before) {
   const goal = polish ? "" : text;
-  let result = await inspect(goal);
+  const skip = new Map(); // old problems, without line numbers -> as shown
+  let result = await inspect(goal, skip, before);
   if (!result) return false;
   let { problems, failed } = result;
   let working = result.works ? structuredClone(state.files) : null; // the last version without errors
-  if (!problems.length && !failed.length) { note(verdict(result, false)); return true; }
+  if (!problems.length && !failed.length) {
+    note(skip.size ? `Your change is made. I left these older problems alone, because you didn't ask about them:\n${list([...skip.values()])}\n\nTo repair them, write: Fix these problems` : verdict(result, false));
+    return true;
+  }
+  let rejected = ""; // why the last fix was undone
   for (let round = 1; round <= FIX_ROUNDS && (problems.length || failed.length); round += 1) {
     const todo = [...failed, ...problems];
-    note(`Checked the result and found:\n${list(todo)}`);
+    note(rejected ? `${lastReply().check}\n\nStill to fix:\n${list(todo)}` : `Checked the result and found:\n${list(todo)}`);
     const saved = structuredClone(state.files);
     const outcome = await askModel(
       `I checked the result of this request: "${text}"\n\nI found these problems:\n${list(todo)}\n\nFix them all, so that ` +
       "the request is fully done. Use edit blocks, and copy the FIND lines from the current files above, because they may " +
-      "have changed. The ids in the HTML and in the JavaScript must match. Keep every other feature and the design.",
+      "have changed. The ids in the HTML and in the JavaScript must match. Keep every other feature and the design." + rejected,
       // Quick first. If that didn't work, take the time to think.
       { label: `Automatic fix, try ${round} of ${FIX_ROUNDS}`, think: (settings.think && !activePlan()) || round > 1 },
     );
@@ -759,16 +976,19 @@ async function checkAndRepair(text, polish = false) {
       note("The fix didn't finish, so the version before it is back.");
       return false;
     }
-    result = await inspect(goal);
+    result = await inspect(goal, skip);
     if (!result) return false;
     failed = result.failed;
     const left = result.problems;
     const progress = result.works || problems.some((problem) => !left.includes(problem));
-    if (!progress || (isEmptyPage(left) && !isEmptyPage(problems))) {
+    if (!progress || (isEmptyPage(left) && !isEmptyPage(problems)) || (isBrokenScript(left) && !isBrokenScript(problems))) {
+      const causes = left.filter((problem) => !problems.includes(problem));
+      rejected = `\n\nYour last fix was undone, so its code is not in the files. ${causes.length ? `It caused this:\n${list(causes)}` : "It changed nothing about these problems."}\nTry a different way.`;
       restore(saved);
-      note("This fix didn't help, so the version before it is back.");
+      note(`This fix didn't help, so the version before it is back.${causes.length ? ` It caused:\n${list(causes)}` : ""}`);
     } else {
       problems = left;
+      rejected = "";
       if (result.works) working = structuredClone(state.files);
       if (!left.length && !failed.length) note(verdict(result, true));
     }
@@ -864,7 +1084,8 @@ async function runCommand(message, command) {
 }
 
 // A request from the user, or a step of a plan. Other messages are automatic follow-ups.
-const isRequest = (message) => message.role === "user" && (!message.label || message.ask);
+// Small talk in between is not a request, so the work before it goes on.
+const isRequest = (message) => message.role === "user" && !message.talk && (!message.label || message.ask);
 
 function lastRequest() {
   const message = state.messages.findLast(isRequest);
@@ -920,10 +1141,11 @@ async function sendResult(command) {
 
 const activePlan = () => state.messages.findLast((message) => message.plan?.state === "going")?.plan;
 
-async function makePlan(text, reason = "") {
+async function makePlan(text, reason = "", seen) {
   if (!await prepare(text)) return;
   const message = { role: "assistant", text: "", files: [] };
-  state.messages.push({ role: "user", text }, message);
+  const goal = [text, seen?.design].filter(Boolean).join("\n\n");
+  state.messages.push({ role: "user", text, seen }, message);
   const controller = new AbortController();
   setRunning(controller);
   drawChat();
@@ -934,13 +1156,13 @@ async function makePlan(text, reason = "") {
     const response = await fetch("/api/plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ request: text, names: Object.keys(state.files), model: $("model").value || null }),
+      body: JSON.stringify({ request: goal, names: Object.keys(state.files), model: $("model").value || null }),
       signal: controller.signal,
     });
     const answer = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(typeof answer.detail === "string" ? answer.detail : `The server answered ${response.status}.`);
     message.text = reason;
-    message.plan = { goal: text, steps: answer.steps, state: "draft" };
+    message.plan = { goal, steps: answer.steps, state: "draft" };
     remembered({ mode: "agent" }); // the next message is about this work, not a new plan
     drawMode();
     status("Check the plan, then start it");
@@ -961,7 +1183,7 @@ function planCard(plan) {
   const add = (text, action, main) => buttons.push({ text, action, main });
   if (plan.state === "draft" && !running) {
     add("Start", () => startPlan(plan), true);
-    add("Do it in one go", () => { plan.state = "dropped"; generate(plan.goal, false, true); });
+    add("Do it in one go", () => { plan.state = "dropped"; generate(plan.goal, { inOneGo: true }); });
     add("Add a step", () => { plan.steps.push({ title: "", detail: "" }); drawChat(); });
     add("Cancel", () => { plan.state = "dropped"; drawChat(); save(); });
   } else if (plan.state === "paused" && !running) {
@@ -1120,9 +1342,14 @@ $("close-settings").onclick = () => $("settings").close();
 // ---------- Attached files ----------
 
 function drawAttached() {
-  $("attached").replaceChildren(...attached.map(({ name }) => {
-    const chip = button(`${name} ×`, () => { attached = attached.filter((file) => file.name !== name); drawAttached(); });
-    chip.ariaLabel = `Take ${name} off`;
+  $("attached").replaceChildren(...[...(running ? [] : pictures), ...attached].map((one) => {
+    const chip = button(`${one.name} ×`, () => {
+      attached = attached.filter((file) => file !== one);
+      pictures = pictures.filter((file) => file !== one);
+      drawAttached();
+    });
+    if (one.thumb) chip.prepend(Object.assign(new Image(), { src: one.thumb, alt: "" }));
+    chip.ariaLabel = `Take ${one.name} off`;
     return chip;
   }));
 }
@@ -1130,12 +1357,14 @@ function drawAttached() {
 async function attach(files) {
   const refused = [];
   for (const file of files) {
+    const picture = await readPicture(file);
+    if (picture) { pictures = [...pictures.filter(({ name }) => name !== picture.name), picture].slice(-MOST_PICTURES); continue; }
     const text = file.size <= 200_000 ? await file.text() : "\0";
     if (text.includes("\0") || text.includes("\uFFFD")) { refused.push(file.name); continue; }
     attached = [...attached.filter(({ name }) => name !== file.name), { name: file.name, content: text }];
   }
   drawAttached();
-  if (refused.length) status(`Only text and code files up to 200 KB work: ${refused.join(", ")} was left out`);
+  if (refused.length) status(`Only pictures, and text and code files up to 200 KB, work: ${refused.join(", ")} was left out`);
 }
 
 $("attach").onclick = () => $("file").click();
@@ -1149,13 +1378,20 @@ for (const type of ["dragover", "dragleave", "drop"]) {
   });
 }
 
+$("prompt").addEventListener("paste", (event) => {
+  const files = [...event.clipboardData.files];
+  if (!files.length || running) return;
+  event.preventDefault();
+  attach(files);
+});
+
 // ---------- Controls ----------
 
 $("composer").addEventListener("submit", (event) => {
   event.preventDefault();
   if (running) { running.abort(); return; }
-  const text = $("prompt").value;
-  if (!text.trim()) return;
+  const text = $("prompt").value.trim() || (pictures.length ? "Build a web page with the design in this picture." : "");
+  if (!text) return;
   $("prompt").value = "";
   generate(text);
 });
@@ -1178,7 +1414,7 @@ $("undo").onclick = () => {
   save();
 };
 $("preview").onclick = () => { setPreview(!previewing); drawCode(); };
-$("improve").onclick = () => { if (narrow()) showCode(false); generate(IMPROVE, true); };
+$("improve").onclick = () => { if (narrow()) showCode(false); generate(IMPROVE, { polish: true }); };
 $("copy").onclick = async () => {
   try {
     await navigator.clipboard.writeText(state.files[state.active].content);

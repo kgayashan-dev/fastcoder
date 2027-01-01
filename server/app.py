@@ -22,14 +22,18 @@ from .commands import run_prompt
 from .design import BASE_CSS, BASE_NAME, has_page, is_static_site, needs_backend, plan, repair
 from .edits import ReplyFiles
 from .guides import guides_for
+from .intent import SECONDS as INTENT_SECONDS
+from .intent import guess, intent_of, quick
 from .planner import make_plan
 from .projects import router as projects_router
 from .providers import DemoProvider, ModelError, choose_provider
+from .look import MAX_PICTURES, describe, is_picture
 from .python_repair import repair_python
 from .review import find_missing
 from .splitter import StreamSplitter
 
 REVIEW_SECONDS = 60
+LOOK_SECONDS = 280  # the model may have to load first
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "60000"))
 
 SYSTEM_PROMPT = """You are a code generator. Reply with one or two sentences of \
@@ -104,6 +108,19 @@ class WarmRequest(BaseModel):
 class ReviewRequest(BaseModel):
     request: str
     inventory: list[str]
+    model: str | None = None
+
+
+class LookRequest(BaseModel):
+    request: str
+    pictures: list[str] = Field(min_length=1, max_length=MAX_PICTURES)
+    colours: str = Field("", max_length=1000)
+    model: str | None = None
+
+
+class IntentRequest(BaseModel):
+    text: str
+    has_files: bool = False
     model: str | None = None
 
 
@@ -289,6 +306,42 @@ async def review(body: ReviewRequest, request: Request):
         raise HTTPException(502, str(error)) from error
 
 
+@app.post("/api/look")
+async def look(body: LookRequest, request: Request):
+    """Describe the design in the attached pictures."""
+    provider = request.app.state.provider
+    if isinstance(provider, DemoProvider):
+        raise HTTPException(400, "Connect a model first. The demo can't look at pictures.")
+    if not all(is_picture(picture) for picture in body.pictures):
+        raise HTTPException(400, "Use PNG, JPEG or WebP pictures of up to 3 MB.")
+    # A coding model often can't see. The default model may.
+    problem = None
+    for model in dict.fromkeys([body.model or provider.model, provider.model]):
+        try:
+            work = describe(provider, model, body.request, body.pictures, body.colours)
+            text = await asyncio.wait_for(work, LOOK_SECONDS)
+            if text:
+                return {"text": text, "model": model}
+        except asyncio.TimeoutError as error:
+            raise HTTPException(504, "Looking at the picture took too long. Close other programs that use the model, then try again.") from error
+        except ModelError as error:
+            problem = error
+    detail = f" {problem}" if problem else ""
+    raise HTTPException(502, f"The model couldn't look at the picture. Choose a model that can see, such as qwen3.5:9b or gemma3:4b.{detail}")
+
+
+@app.post("/api/intent")
+async def intent(body: IntentRequest, request: Request):
+    """What a message wants: talk, question, new or work."""
+    provider = request.app.state.provider
+    if isinstance(provider, DemoProvider):
+        return {"kind": quick(body.text, body.has_files) or guess(body.text)}
+    try:
+        return {"kind": await asyncio.wait_for(intent_of(provider, body.model, body.text, body.has_files), INTENT_SECONDS)}
+    except (asyncio.TimeoutError, ModelError):
+        return {"kind": guess(body.text)}
+
+
 @app.post("/api/plan")
 async def plan_steps(body: PlanRequest, request: Request):
     provider = request.app.state.provider
@@ -329,4 +382,15 @@ async def generate(body: GenerateRequest, request: Request):
 
 app.include_router(projects_router)
 app.include_router(commands_router)
-app.mount("/", StaticFiles(directory=Path(__file__).parent.parent / "web", html=True))
+
+
+class FreshFiles(StaticFiles):
+    """The browser asks each time if a file has changed, so an update never mixes old and new files."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/", FreshFiles(directory=Path(__file__).parent.parent / "web", html=True))

@@ -14,6 +14,8 @@ from .repair import BASE_CSS, repair  # noqa: F401 (used by server/app.py)
 BASE_NAME = "base.css"
 EXAMPLE = "\n\n" + (Path(__file__).parent / "example.md").read_text(encoding="utf-8")
 
+DASHBOARD_EXAMPLE = "\n\n" + (Path(__file__).parent / "dashboard.md").read_text(encoding="utf-8")
+
 SELLS = re.compile(r"\b(shop|store|cart|basket|checkout|buy|orders?|ordering|e-?commerce|sell|sells|selling)\b", re.I)
 PHOTOS = re.compile(r"\b(photos?|pictures?|images?|photography)\b|https?://\S+", re.I)
 
@@ -54,7 +56,8 @@ def example_for(text):
     return example
 
 
-WEB = re.compile(r"\b(html|css|web ?(site|page|app)s?|landing|home ?page|portfolio|online (store|shop)|storefront)\b", re.I)
+WEB = re.compile(r"\b(html|css|web ?(site|page|app)s?|landing|home ?page|portfolio|online (store|shop)|storefront|dashboards?)\b|attached a picture of a design", re.I)
+DASHBOARD = re.compile(r"\b(dashboards?|admin (panel|page|area)|control panel|back[- ]office)\b", re.I)
 OTHER_STACK = re.compile(r"\b(python|java|c#|php|ruby|django|flask|react|next\.?js|vue|angular|svelte|tailwind|bootstrap)\b", re.I)
 
 DESIGN_GUIDE = """
@@ -72,6 +75,19 @@ more than two fonts.
 
 PHOTO_RULE = next(line for line in DESIGN_GUIDE.splitlines() if 'class="photo"' in line) + "\n"
 PLAIN_GUIDE = "\n".join(line for line in DESIGN_GUIDE.splitlines() if 'class="photo"' not in line)
+DRAWS = re.compile(r"innerHTML|createElement\(|insertAdjacentHTML")
+
+
+def drawn_photos(files):
+    """Where the photos of a list go if a script draws that list: in the HTML they would be lost."""
+    for file in files:
+        if file["name"].endswith(".js") and DRAWS.search(file["content"]) and 'class="photo"' in file["content"]:
+            return (f"\n- {file['name']} draws the list, so its photos go in {file['name']}: give every item in the array an `image` field "
+                    'and change the template to <div class="photo"><img src="${p.image}" alt="${p.name}"></div>. '
+                    "Don't write the list items in the HTML.")
+    return ""
+
+
 BACKEND_FILE = re.compile(r"\.(py|cs|php|rb|go|java)$|(^|/)(package\.json|server\.[cm]?js)$", re.I)
 LOOKS = re.compile(r"\b(page|html|front-?end|design|colou?rs?|style|layout|button|table|form|phone|mobile)\b", re.I)
 
@@ -92,6 +108,28 @@ toggle "open" on nav); site-footer
 - Cards: card > photo + card-info (name left, price right) + btn small
 - Cart or menu panel: drawer and overlay (add "open" to both to show them); hide
 - Questions: plain <details><summary>, no class needed"""
+
+
+DASHBOARD_GUIDE = """
+
+This is a working screen that people use every day, not a shop front:
+- Use the colours and style that the user asks for. If they name none, pick a calm background and one accent colour.
+- Every item of the menu opens its own view with real content. Every button and field works.
+- Work out every total and every number card from the data in app.js, so that they always agree.
+- Use real, specific sample data for the business.
+
+base.css is already in the project. Don't write it. Link it before your own stylesheet:
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="style.css">
+style.css holds one :root block with the colours and fonts, and nothing else. base.css already styles these \
+classes, so rules for them make the page worse:
+- app > side (logo, nav with buttons; "active" on the open one) + main
+- main > view (one for each menu item; hidden when closed) > topbar (h1, and an input on the right), stats, panels, panel
+- stats > stat > span (label) + strong (number)
+- panels: a wide panel and a narrow one. panel: h2 with bars, rows or a table
+- bars > div > span (number) + i style="--h:60%" + span (label); "best" on the highest
+- rows > li > span + strong; tag; num (numbers in a table, on both th and td); form > label > span + input with its own id; btn, btn outline, btn small, input
+- Colours: --side and --on-side for the menu, --bar for the bars, --accent for what is active"""
 
 
 BACKEND = re.compile(r"\b(back-?end|api|server|database|sqlite|node(\.?js)?|express|fastapi|flask|django|asp\.?net|python|php|laravel)\b|\.net\b", re.I)
@@ -132,6 +170,8 @@ def plan(text, files):
     guide = DESIGN_GUIDE + (BASE_GUIDE if has_base or add_base else "")
     # A worked example helps a small model more than rules do. Later requests have
     # the page itself to follow.
+    if add_base and DASHBOARD.search(text):
+        return DASHBOARD_GUIDE + DASHBOARD_EXAMPLE, True
     if PHOTOS.search(text):
-        guide = guide.replace(PHOTO_RULE, "") + PHOTO_GUIDE
+        guide = guide.replace(PHOTO_RULE, "") + PHOTO_GUIDE + drawn_photos(files)
     return guide + ("" if has_page(files) else example_for(text)), add_base

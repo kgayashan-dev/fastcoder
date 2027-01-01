@@ -15,12 +15,14 @@ from fastapi.testclient import TestClient
 
 from server import providers
 from server.app import GenerateRequest, app, build_messages, generate_events
-from server.design import BASE_CSS, EXAMPLE, example_for, plan
+from server.design import BASE_CSS, DASHBOARD_EXAMPLE, EXAMPLE, example_for, plan
 from server.design.repair import contrast, repair, theme_of
 from server import commands, planner, projects
 from server.commands import run_events
 from server.edits import apply_edits
 from server.guides import DATABASE_GUIDE, FASTAPI_GUIDE, PAGE_GUIDE, guides_for
+from server.edits import ReplyFiles
+from server.intent import intent_of, quick
 from server.planner import read_steps
 from server.python_repair import repair_python
 from server.providers import ModelError, OpenAICompatibleProvider
@@ -287,9 +289,10 @@ def test_html_fixes():
 
 
 def test_example_needs_no_fixes_and_other_projects_are_left_alone():
-    example = dict(re.findall(r"```\w+ (\S+)\n(.*?)\n```", EXAMPLE, re.S))
-    assert set(example) == {"index.html", "style.css", "app.js"}
-    assert not list(repair(example, BASE, True))
+    for text in (EXAMPLE, DASHBOARD_EXAMPLE):
+        example = dict(re.findall(r"```\w+ (\S+)\n(.*?)\n```", text, re.S))
+        assert set(example) == {"index.html", "style.css", "app.js"}
+        assert not list(repair(example, BASE, True))
     assert not list(repair({"index.html": "<img src='a.jpg'>"}, {}, True))
 
 
@@ -316,7 +319,7 @@ def test_review_lists_what_is_missing(monkeypatch):
         if req.url.path.endswith("/models"):
             return httpx.Response(200, json={"data": []})
         sent.append(json.loads(req.content))
-        text = "- a search box => MISSING\n2. **a sort menu** -> MISSING\n- a sort menu => MISSING\n- cart => button: Cart\nThat is all."
+        text = "- a search box => MISSING\n2. **a sort menu** -> MISSING\n- a sort menu => MISSING\n- cart => button: Cart\n- search photo => MISSING\nThat is all."
         return httpx.Response(200, text="data: " + json.dumps({"choices": [{"delta": {"content": text}}]}) + "\n\n")
 
     monkeypatch.setattr(
@@ -325,7 +328,7 @@ def test_review_lists_what_is_missing(monkeypatch):
     monkeypatch.setenv("MODEL_BASE_URL", "http://model/v1")
     monkeypatch.setenv("MODEL_NAME", "m")
     with TestClient(app) as client:
-        reply = client.post("/api/review", json={"request": "Add search", "inventory": ["button: Cart"], "model": "z"})
+        reply = client.post("/api/review", json={"request": "Add search and a menu for sorting", "inventory": ["button: Cart", "photo: A shirt"], "model": "z"})
     assert reply.json() == {"missing": ["a search box", "a sort menu"], "finished": True}
     assert sent[0]["model"] == "z" and "- button: Cart" in sent[0]["messages"][1]["content"]
 
@@ -744,3 +747,143 @@ def test_the_example_has_only_what_the_request_needs():
     guide, _ = plan("A website for a cafe with photos", [])
     assert "Never build an address" in guide and "Never link to image files" not in guide
     assert "Never build an address" not in plan("A website for a cafe", [])[0]
+
+
+@pytest.mark.parametrize("text, files, kind", [
+    ("how are you", True, "talk"), ("Hi!", False, "talk"), ("hello there, how are you?", True, "talk"), ("Thanks a lot!", True, "talk"),
+    ("ok", True, "talk"), ("ok thanks", True, "talk"), ("who are you?", False, "talk"), ("Ayubowan", False, "talk"), ("???", True, "talk"),
+    ("yes", True, "work"), ("continue", True, "work"), ("fix it", True, "work"),
+    ("Make the header green", True, "work"), ("can you add a search box?", True, "work"), ("hi, please add a footer", True, "work"),
+    ("run the tests", True, "work"), ("Write a Python program that adds numbers", False, "work"),
+    ("how does the cart work?", False, "question"), ("What does app.js do?", True, "question"), ("explain this code", True, "question"),
+    ("why is the button not working?", True, None), ("What is the capital of France?", True, None), ("the menu looks odd", True, None),
+    ("the cart is empty after i press add", True, None),
+    ('create an html css js based web site for clothing brand called "Navoryoo"', True, "new"),
+    ("Build a modern, responsive, single-file website (index.html)", True, "new"), ("Create an online store for shoes", True, "new"),
+    ("create an html css js based web site for shoes", False, "work"),
+    ("Create a menu for the site", True, "work"), ("add a contact page to the website", True, "work"), ("Write a test for the app", True, "work"),
+    ("make the site blue", True, "work"), ("Create a footer", True, "work"),
+])
+def test_clear_messages_are_recognised_by_their_words(text, files, kind):
+    assert quick(text, files) == kind
+
+
+def test_the_model_decides_about_the_rest():
+    class Fake:
+        def __init__(self, answer):
+            self.answer, self.asked = answer, 0
+
+        async def stream(self, messages, files, model, think=None):
+            self.asked += 1
+            for piece in self.answer:
+                yield {"text": piece}
+
+    def decide(answer, text="the menu looks odd"):
+        fake = Fake(answer)
+        return asyncio.run(intent_of(fake, "m", text, True)), fake.asked
+
+    assert decide("WORK") == ("work", 1) and decide(" talk.") == ("talk", 1)
+    assert decide("Hmm" * 100) == ("work", 1) and decide("", "is red nice for it or not?")[0] == "question"
+    assert decide("WORK", "how are you") == ("talk", 0)  # no need to ask
+
+
+def test_an_edit_without_a_name_finds_its_file():
+    def send(block, files):
+        splitter, reply, events = StreamSplitter(files, "x"), ReplyFiles(files), []
+        for event in splitter.feed(f"```edit\n<<<<<<< FIND\n{block}\n>>>>>>> REPLACE\n```\n") + splitter.finish():
+            events += reply.watch(event)
+        return reply, events
+
+    files = {"a.js": "let x = 1;\n", "index.html": "<p>Hi</p>\n"}
+    reply, events = send("let x = 1;\n=======\nlet x = 2;", files)
+    assert reply.written == {"a.js": "let x = 2;\n"} and [(e["name"], e["content"]) for e in events][1] == ("a.js", "let x = 2;\n")
+    assert events[0]["content"] is None and not events[0]["failed"]
+    assert "no such file" in send("nothing\n=======\ny", files)[1][0]["failed"][0]  # two files, so don't guess
+    page = "<!doctype html>\n<html>new</html>"
+    reply = ReplyFiles({"index.html": "<!DOCTYPE html>\n<html>old</html>\n"})
+    for event in ({"type": "file_start", "name": "index.html", "lang": "edit"},
+                  {"type": "code", "text": f"<<<<<<< FIND\n<!doctype html>\n...\n=======\n{page}\n>>>>>>> REPLACE\n"}, {"type": "file_end"}):
+        reply.watch(event)
+    assert reply.written["index.html"] == page + "\n"
+
+
+def test_the_browser_always_checks_for_new_files():
+    with TestClient(app) as client:
+        for path in ("/", "/app.js", "/style.css"):
+            assert client.get(path).headers["cache-control"] == "no-cache"
+        assert client.get("/app.js", headers={"if-none-match": client.get("/app.js").headers["etag"]}).status_code == 304
+
+
+def test_an_edit_can_change_a_part_of_a_line():
+    block = "<<<<<<< FIND\n<h1>Hi</h1>\n=======\n<h1>Hello</h1>\n>>>>>>> REPLACE\n"
+    assert apply_edits("<main><h1>Hi</h1></main>\n", block) == ("<main><h1>Hello</h1></main>\n", 1, [])
+    assert apply_edits("<h1>Hi</h1><h1>Hi</h1>\n", block)[1] == 0  # twice, so it isn't clear which
+
+
+def test_review_ignores_things_nobody_asked_for():
+    from server.review import asked_for
+    request = "Use real photos for the hero and all 6 products. Change the main headline and the Oxford Shirt price."
+    assert not asked_for("search box", request) and not asked_for("newsletter form", request)
+    assert asked_for("product price", request) and asked_for("hero photo", request)
+    assert asked_for("a menu", "Add a menu") and asked_for("contact form", "A page with a form for contacts")
+
+
+def test_photos_of_a_drawn_list_go_in_the_script():
+    page = {"name": "index.html", "content": '<div id="products"></div><script src="app.js"></script>'}
+    script = {"name": "app.js", "content": '$("products").innerHTML = items.map((p) => `<div class="photo" style="--c1:${p.c1}"></div>`).join("");'}
+    assert "app.js draws the list" in plan("Use real photos", [page, script])[0]
+    assert "draws the list" not in plan("Use real photos", [page])[0]
+    assert "draws the list" not in plan("Make the text bigger", [page, script])[0]
+
+
+def test_photos_in_the_list_are_shown_in_the_cards():
+    js = """const items = [{ name: "Shirt", c1: "#fff", image: "https://x.org/a?w=8" }];
+    list.innerHTML = items.map((p) => `<article><div class="photo" style="--c1:${p.c1};--c2:${p.c2}"></div><h3>${p.name}</h3></article>`);"""
+    text, notes = fixed("app.js", js)
+    assert '<div class="photo"><img src="${p.image}" alt="${p.name}"></div><h3>' in text and len(notes) == 1
+    assert fixed("app.js", text) == (text, [])
+    for same in (js.replace("image:", "size:"), js + "card.style.background = item.image;", js + "items.forEach(({ name, image }) => add(image));"):
+        assert fixed("app.js", same) == (same, [])
+
+
+def test_look_describes_a_picture_and_falls_back_to_a_model_that_sees(monkeypatch):
+    sent = []
+
+    def handler(req):
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        body = json.loads(req.content)
+        sent.append(body)
+        if body["model"] == "blind":
+            return httpx.Response(400, text="this model can't read images")
+        return httpx.Response(200, text="data: " + json.dumps({"choices": [{"delta": {"content": "Kind: dashboard"}}]}) + "\n\n")
+
+    monkeypatch.setattr(
+        providers.httpx, "AsyncClient",
+        lambda **kw: REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setenv("MODEL_BASE_URL", "http://model/v1")
+    monkeypatch.setenv("MODEL_NAME", "sees")
+    picture = "data:image/jpeg;base64,/9j/4AAQ"
+    with TestClient(app) as client:
+        ask = lambda **more: client.post("/api/look", json={"request": "Like this", "pictures": [picture], **more})  # noqa: E731
+        assert ask(model="blind", colours="#fff").json() == {"text": "Kind: dashboard", "model": "sees"}
+        assert ask(pictures=["https://x.org/a.png"]).status_code == 400
+        assert ask(pictures=["data:image/svg+xml;base64,AAAA"]).status_code == 400
+        assert ask(pictures=[picture] * 3).status_code == 422
+    parts = sent[-1]["messages"][1]["content"]
+    assert parts[1] == {"type": "image_url", "image_url": {"url": picture}} and "#fff" in parts[0]["text"]
+
+
+def test_a_dashboard_gets_its_own_guide():
+    guide, base = plan("Build a stock dashboard for a batik shop", [])
+    assert base and "Canal Bikes" in guide and "Harbour Clay" not in guide
+    guide, _ = plan("Build a page for my shop\n\nThe user attached a picture of a design. Kind: website", [])
+    assert "Harbour Clay" in guide
+    assert plan("Build a dashboard in React", []) == ("", False)
+
+
+def test_a_missing_dollar_function_is_added():
+    text, notes = fixed("app.js", '$("total").textContent = 5;')
+    assert text.startswith("const $ = (name) => document.getElementById(name);") and notes == ["added the missing $ function"]
+    assert "querySelector(name)" in fixed("app.js", '$("#total").textContent = 5;')[0]
+    assert fixed("app.js", text) == (text, [])

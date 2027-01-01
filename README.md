@@ -67,6 +67,18 @@ Edit `server/design/` to change the guide or the base styles to your own taste.
 A larger model has a better eye. If your computer has the memory, try
 `qwen2.5-coder:14b` (9 GB) or `qwen3-coder:30b` (19 GB, needs about 32 GB of memory).
 
+Dashboards and admin pages get their own guide and classes: a side menu, number cards, a bar
+chart, lists and tables (`server/design/dashboard.md`).
+
+### Design from a picture
+
+Attach a screenshot or a sketch with the paper clip, by dropping it on the chat, or by pasting it,
+and say what to build. The model describes the layout in words (`server/look.py`), and the browser
+measures the colours (`web/picture.js`). Both go to the model with your request and stay in the
+chat, under "What I saw in the picture". The model must be able to see pictures, such as
+`qwen3.5:9b` or `gemma3:4b`. If the chosen one can't, the default model looks instead. Expect the
+same kind of layout and colours, not an exact copy.
+
 ### The agent tests its own work
 
 After it writes a web page, Fastcoder opens it in a hidden sandbox at phone width, uses it
@@ -78,6 +90,20 @@ page runs, it also asks the model to compare your request with a list of what is
 on the page (`server/review.py`), to catch features that were left out. The code is in `web/check.js`.
 A page that gets its data from its own backend is not tested this way, because the sandbox
 has no server. Start the server from its card and try the page yourself.
+
+### What a message wants
+
+In Agent and Plan mode, `server/intent.py` first works out what you mean. Greetings and questions
+get an answer, and no file changes. Clear messages are recognised by their words, at once. For
+the rest, the model answers with one word, which takes about a second. If you ask for a new
+website or app while the project already has files, Fastcoder asks whether to start a new project.
+
+### What changed
+
+After each reply, every changed file has a card with the number of added and removed lines. Click
+it to see them in green and red. **Undo** brings back the version before that change, and **Put
+back** returns to it. Undo works until you reload the page or open another chat; the coloured
+lines stay in the chat. The code is in `web/diff.js`.
 
 ### Plans for big tasks
 

@@ -18,6 +18,7 @@ edit that doesn't fit is reported in words that can go straight back to the mode
 import re
 
 PAIR = re.compile(r"^<{5,}[^\n]*\n(.*?)^={5,}[ \t]*\n(.*?)^>{5,}[^\n]*$", re.M | re.S)
+UNNAMED = "an unnamed file"  # what the splitter calls an edit block without a name
 WHOLE_FILE_KINDS = (".js", ".ts", ".html", ".htm", ".py")
 
 
@@ -50,13 +51,17 @@ def apply_one(text, find, replace):
     if not find.strip():
         return text, "the FIND part is empty"
     count = text.count(find)
-    if count == 1:
+    at = text.find(find)
+    starts_line = at == 0 or text[at - 1:at] == "\n"
+    if count == 1 and (starts_line or text.count(find.strip()) == 1):
         return text.replace(find, replace), None
     lines, wanted = text.split("\n"), find.rstrip("\n").split("\n")
     places = find_loosely(lines, wanted)
     quote = next(line.strip() for line in wanted if line.strip())[:120]
     if len(places) > 1:
         return text, f"the FIND lines starting with `{quote}` are in the file {len(places)} times. Add more lines around them"
+    if not places and text.count(find.strip()) == 1:  # a part of a longer line
+        return text.replace(find.strip(), replace.strip()), None
     if not places:
         return text, f"the FIND lines starting with `{quote}` are not in the file. Copy them exactly from the current file"
     at = places[0]
@@ -103,7 +108,19 @@ class ReplyFiles:
         name, block, old = self.name, self.block, self.now.get(self.name)
         if is_edit(self.lang, block):
             if old is None:
+                home = self._home_of(block) if name == UNNAMED else None
+                if home:  # the model forgot the name, but the lines fit only one file
+                    new, done, failed = apply_edits(self.now[home], block)
+                    if done:
+                        self.now[home] = self.written[home] = new
+                    forgotten = self._edited(None, 0, [])
+                    self.name = home
+                    return [forgotten, self._edited(new, done, failed)]
                 return [self._edited(None, 0, ["there is no such file. Write it as a whole"])]
+            whole = self._whole_page(name, block)
+            if whole:
+                self.now[name] = self.written[name] = whole
+                return [self._edited(whole, 1, [])]
             new, done, failed = apply_edits(old, block)
             if done:
                 self.now[name] = self.written[name] = new
@@ -120,6 +137,23 @@ class ReplyFiles:
             return [self._edited(old, 0, ["the block had only a part of the file. Use an edit block with FIND and REPLACE for a part"])]
         self.now[name] = self.written[name] = block
         return []
+
+    def _whole_page(self, name, block):
+        """Some models put a complete new page in the REPLACE part. Then there is nothing to find."""
+        pairs = PAIR.findall(block)
+        if len(pairs) != 1 or not name.endswith((".html", ".htm")):
+            return None
+        page = pairs[0][1].strip()
+        return f"{page}\n" if re.match(r"<!doctype html", page, re.I) and page.lower().endswith("</html>") else None
+
+    def _home_of(self, block):
+        """The only file that this edit can be for, or None."""
+        fits = {name: apply_edits(text, block)[1] for name, text in self.now.items()}
+        best = max(fits.values(), default=0)
+        homes = [name for name, done in fits.items() if done == best]
+        if not best:  # no line fits. With one file, the reason is still worth telling
+            homes = [name for name in homes if name != "base.css"]
+        return homes[0] if len(homes) == 1 else None
 
     def _edited(self, content, done, failed):
         return {"type": "file_edit", "name": self.name, "content": content, "applied": done,

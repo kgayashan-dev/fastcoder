@@ -23,13 +23,16 @@ function probe(token) {
   // What a visitor can see, for the check that nothing is missing.
   const takeInventory = () => {
     const items = [];
-    for (const element of document.querySelectorAll("section, footer, img, h1, h2, h3, summary, a, button, input, select, textarea, form")) {
-      if (element.closest(".drawer, dialog, [hidden]")) continue;
+    for (const element of document.querySelectorAll("header, section, footer, img, h1, h2, h3, summary, a, button, input, select, textarea, form, table")) {
+      // A closed section is a page that the menu opens, so it counts.
+      if (element.closest(".drawer, dialog, [hidden]:not(section, .view)")) continue;
       const label = words(element.labels?.[0]?.textContent) || words(element.getAttribute("aria-label")) || words(element.placeholder);
       const tag = element.localName;
-      if (tag === "section" || tag === "footer") items.push(`section: ${element.id || element.classList[0] || words(element.querySelector("h2")?.textContent)}`);
+      if (tag === "header") items.push("section: header at the top");
+      else if (tag === "section" || tag === "footer") items.push(`section: ${element.id || element.classList[0] || words(element.querySelector("h2")?.textContent)}`);
       else if (tag === "img") items.push(`photo: ${words(element.alt)}`);
       else if (/^h\d$/.test(tag)) items.push(`heading: ${words(element.textContent)}`);
+      else if (tag === "table") items.push(`table with columns ${[...element.querySelectorAll("th")].map((cell) => words(cell.textContent)).join(", ")}, ${element.tBodies[0]?.rows.length ?? 0} rows`);
       else if (tag === "summary") items.push(`question that opens: ${words(element.textContent)}`);
       else if (tag === "a") items.push(`link: ${words(element.textContent)}`);
       else if (tag === "button") items.push(`button: ${words(element.textContent) || label}`);
@@ -37,7 +40,9 @@ function probe(token) {
       else if (tag === "select") items.push(`menu: ${label} with choices ${[...element.options].map((option) => words(option.text)).join(", ")}`);
       else items.push(`${tag}: ${label}`);
     }
-    return [...new Set(items)].slice(0, 80);
+    // The text of each card, so that prices and types are in the list too.
+    for (const card of [...document.querySelectorAll("main article, main .card")].slice(0, 12)) items.push(`item in a list: ${words(card.innerText)}`);
+    return [...new Set(items)].slice(0, 90);
   };
   // Browsers slow down timers in background tabs, but not messages. So wait with messages.
   const pause = async (time = 80) => {
@@ -217,9 +222,11 @@ function probe(token) {
   }
 
   let inventory = [];
+  let photos = [];
   const visit = async () => {
     await pause(300);
     inventory = takeInventory();
+    photos = [...document.images].map((image) => [image.getAttribute("src"), image.closest("[id]")?.id]);
     const width = document.documentElement.scrollWidth;
     if (width > innerWidth + 4) add(`On a ${innerWidth}px wide phone the page is ${width}px wide, so it scrolls sideways`);
     for (const element of document.querySelectorAll("main .grid, main [id]")) {
@@ -240,7 +247,7 @@ function probe(token) {
     } catch (error) {
       add(`${error} (${when})`);
     }
-    parent.postMessage({ token, problems: [...problems], inventory }, "*");
+    parent.postMessage({ token, problems: [...problems], inventory, photos }, "*");
   });
 }
 
@@ -272,6 +279,18 @@ export function unusedPhotos(request, files) {
   });
 }
 
+// "shown" has [address, id of its part] for each photo on the loaded page.
+// Photos that are in the HTML but gone once the page has loaded, because a script draws that part again.
+export function lostPhotos(html, shown) {
+  const images = [...new DOMParser().parseFromString(html, "text/html").images];
+  const isShown = (image) => shown.some(([source, part]) => source === image.getAttribute("src") || part === image.closest("[id]").id);
+  const lost = images.filter((image) => image.closest("[id]") && !isShown(image));
+  if (!lost.length) return [];
+  const names = lost.slice(0, 6).map((image) => image.alt || image.getAttribute("src")).join(", ");
+  return [`These photos are in the HTML but visitors don't see them: ${names}. The script draws #${lost[0].closest("[id]").id} again without them. ` +
+    "Give every item in the script's array an image field with its address, show it in the script's template with <img>, and remove the copies from the HTML"];
+}
+
 // Returns { problems, inventory }, or null if the page couldn't be tested.
 export async function checkPage(files, signal) {
   const name = mainPage(files);
@@ -291,7 +310,7 @@ export async function checkPage(files, signal) {
   let finish;
   const found = await new Promise((resolve) => {
     finish = (event) => {
-      if (event.source === frame.contentWindow && event.data?.token === token) resolve({ problems: event.data.problems.map(describe), inventory: event.data.inventory });
+      if (event.source === frame.contentWindow && event.data?.token === token) resolve({ problems: event.data.problems.map(describe), inventory: event.data.inventory, photos: event.data.photos });
     };
     addEventListener("message", finish);
     signal?.addEventListener("abort", () => resolve(null));
@@ -303,5 +322,5 @@ export async function checkPage(files, signal) {
   if (signal?.aborted) return null;
   const missing = missingElements(files, name);
   if (!found && !missing.length) return null;
-  return { problems: [...missing, ...(found?.problems ?? [])], inventory: found?.inventory ?? [] };
+  return { problems: [...missing, ...(found?.problems ?? []), ...(found?.photos ? lostPhotos(files[name], found.photos) : [])], inventory: found?.inventory ?? [] };
 }

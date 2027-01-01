@@ -119,14 +119,18 @@ BASE_THEME = theme_of(BASE_CSS)
 def fix_theme(theme):
     """Return the theme with readable colours, and whether anything changed."""
     fixed = dict(theme)
-    look = lambda name: fixed.get(name, BASE_THEME[name])  # noqa: E731
+    look = lambda name: fixed[name] if name in fixed else BASE_THEME[name]  # noqa: E731
     for name in ("--text", "--muted"):
         need = 4.5
         if min(contrast(look(name), look("--bg")), contrast(look(name), look("--surface"))) < need:
             dark_page = (luminance(look("--bg")) or 1) < 0.2
             fixed[name] = {"--text": ("#1b1d1a", "#f6f6f2"), "--muted": ("#565a53", "#c3c7bf")}[name][dark_page]
-    if contrast(look("--on-accent"), look("--accent")) < 4.5:
-        fixed["--on-accent"] = max(("#ffffff", "#14150f"), key=lambda c: contrast(c, look("--accent")))
+    for name, back in (("--on-accent", "--accent"), ("--on-side", "--side")):
+        if back == "--side" and back not in fixed:
+            continue
+        front = fixed.get(name, look("--on-accent" if back == "--accent" else "--text"))
+        if contrast(front, look(back)) < 4.5:
+            fixed[name] = max(("#ffffff", "#14150f"), key=lambda c: contrast(c, look(back)))
     return fixed, fixed != theme
 
 
@@ -210,6 +214,21 @@ def repair_html(html, files):
     return html, notes
 
 
+def show_photos(js):
+    """Small models give every item a photo address and then forget to show it in the card."""
+    field = re.search(r"[{,]\s*[\"']?(image|photo|img|picture)[\"']?\s*:\s*[\"'`]https?://", js)
+    if not field or re.search(rf"\.{field[1]}\b|\[[\"']{field[1]}|\{{[^{{}}:]*\b{field[1]}\b[^{{}}:]*\}}\s*(\)\s*=>|=)", js):
+        return js  # no photos, or the script already uses them
+    label = next((name for name in ("name", "title") if re.search(rf"[{{,]\s*[\"']?{name}[\"']?\s*:", js)), None)
+
+    def area(match):
+        item = re.search(r"\$\{(\w+)\.\w+", match[0] + js[match.end():match.end() + 300])
+        alt = f"${{{item[1]}.{label}}}" if item and label else ""
+        return f'<div class="photo"><img src="${{{item[1]}.{field[1]}}}" alt="{alt}"></div>' if item else match[0]
+
+    return re.sub(r'<div class="photo"(?: style="[^"]*")?>\s*</div>', area, js)
+
+
 def repair_js(js, files):
     """Replace <img> tags in templates that point to a made-up local picture."""
     def picture(match):
@@ -219,7 +238,14 @@ def repair_js(js, files):
         return '<div class="photo"></div>' if made_up and not exists(path, files) else match[0]
 
     fixed = re.sub(r"<img\b(?:\$\{[^}]*\}|[^>$]|\$(?!\{))*>", picture, js)
-    return fixed, ["replaced pictures that don't exist with colour areas"] if fixed != js else []
+    notes = ["replaced pictures that don't exist with colour areas"] if fixed != js else []
+    everything = "\n".join(content for name, content in files.items() if name.endswith((".js", ".html", ".htm")))
+    if re.search(r"(?<![\w$.])\$\(", js) and not re.search(r"(const|let|var)\s+\$\s*=|function\s+\$\s*\(|jquery", everything, re.I):
+        by_id = not re.search(r"(?<![\w$.])\$\(\s*[\"'`][.#\[]", js)
+        fixed = f"const $ = (name) => document.{'getElementById' if by_id else 'querySelector'}(name);\n{fixed}"
+        notes.append("added the missing $ function")
+    shown = show_photos(fixed)
+    return shown, notes + (["showed each item's photo in its card"] if shown != fixed else [])
 
 
 def repair(written, old, strict):
